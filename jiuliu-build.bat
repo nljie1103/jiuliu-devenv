@@ -2,10 +2,10 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 color 07
-title Jiuliu Build - v0.1.3
+title Jiuliu Build - v0.1.4
 
 echo ============================================================
-echo   Jiuliu DevEnv v0.1.3 - Release Builder
+echo   Jiuliu DevEnv v0.1.4 - Release Builder
 echo ============================================================
 echo.
 
@@ -16,7 +16,7 @@ echo.
 
 echo [Check] pnpm
 where pnpm >nul 2>&1 || goto :missing_pnpm
-pnpm --version || goto :failed
+call pnpm --version || goto :failed
 echo.
 
 echo [Check] Rust
