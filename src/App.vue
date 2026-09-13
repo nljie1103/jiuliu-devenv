@@ -128,7 +128,7 @@ onMounted(() => {
         </nav>
 
         <div class="border-t border-border p-2">
-          <div v-if="!collapsed" class="px-3 py-2 text-[11px] text-muted-foreground">v0.1.4 · 只读扫描版</div>
+          <div v-if="!collapsed" class="px-3 py-2 text-[11px] text-muted-foreground">v0.1.5 · 只读扫描版</div>
         </div>
       </aside>
 

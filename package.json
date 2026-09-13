@@ -1,7 +1,7 @@
 {
   "name": "jiuliu-devenv",
   "private": true,
-  "version": "0.1.4",
+  "version": "0.1.5",
   "type": "module",
   "scripts": {
     "dev": "vite --port 1420",
@@ -29,10 +29,5 @@
     "vite": "^7.0.0",
     "vue-tsc": "^3.0.0"
   },
-  "packageManager": "pnpm@12.4.1",
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild"
-    ]
-  }
+  "packageManager": "pnpm@12.4.1"
 }
