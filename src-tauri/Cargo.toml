@@ -1,6 +1,6 @@
 [package]
 name = "jiuliu-devenv"
-version = "0.1.1"
+version = "0.1.2"
 description = "九流 · 构建环境安装与整理"
 authors = ["Jiuliu"]
 edition = "2021"

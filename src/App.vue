@@ -16,7 +16,7 @@ import {
   Settings,
   Sun,
   Wrench,
-} from 'lucide-vue-next'
+} from '@lucide/vue'
 import AppBadge from '@/components/ui/AppBadge.vue'
 import AppButton from '@/components/ui/AppButton.vue'
 import AppCard from '@/components/ui/AppCard.vue'
@@ -128,7 +128,7 @@ onMounted(() => {
         </nav>
 
         <div class="border-t border-border p-2">
-          <div v-if="!collapsed" class="px-3 py-2 text-[11px] text-muted-foreground">v0.1.1 · 只读扫描版</div>
+          <div v-if="!collapsed" class="px-3 py-2 text-[11px] text-muted-foreground">v0.1.2 · 只读扫描版</div>
         </div>
       </aside>
 
