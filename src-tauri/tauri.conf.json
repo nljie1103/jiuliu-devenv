@@ -29,9 +29,14 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis"],
+    "targets": [
+      "nsis"
+    ],
     "category": "DeveloperTool",
     "shortDescription": "Windows 开发环境扫描、安装与整理工具",
-    "longDescription": "九流 · 构建环境安装与整理：统一扫描与管理 Windows 上的 Python、Node.js、Java、PHP、Git 与编译工具链。"
+    "longDescription": "九流 · 构建环境安装与整理：统一扫描与管理 Windows 上的 Python、Node.js、Java、PHP、Git 与编译工具链。",
+    "icon": [
+      "icons/icon.ico"
+    ]
   }
 }
