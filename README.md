@@ -1,83 +1,58 @@
-# 九流 · 构建环境安装与整理
+# 九流 · 构建环境安装与整理 v0.1.9
 
-Windows 开发环境统一管理器。当前版本 **v0.1.8** 仍为安全的只读扫描版。
+Windows 开发环境资产扫描与后续统一管理工具。
 
-## 技术栈
+## v0.1.9 重点
 
-- Tauri 2
-- Rust
-- Vue 3 + TypeScript
-- Vite
-- Tailwind CSS 4
-- shadcn 风格组件结构
-- Lucide Icons (`@lucide/vue`)
+- 已安装环境与安装新环境统一采用六大分类：Runtime、Toolchain、IDE / 编辑器、AI 开发工具、基础开发工具、服务与 SDK。
+- 已安装环境改为卡片网格，不再把所有 executable 纵向铺满页面；详情通过弹窗展开。
+- 扫描范围扩大到 VS Code、Cursor、Visual Studio / Build Tools、Codex、Claude Code、ChatGPT、WorkBuddy、GitHub CLI、WSL、Docker、ADB、CUDA、数据库与云 CLI 等。
+- Runtime 区分真实运行入口、Windows App Alias、配套工具、SDK / Runtime 组件与安装记录。
+- PHP / Python 等“当前生效版本”严格按真实 PATH 入口优先级标记，不再按路径字母顺序误判。
+- .NET 读取 SDK 与 Runtime 列表；Visual Studio / Build Tools 通过 `vswhere` 识别；Windows SDK 从 Windows Kits 目录识别。
+- 扫描命令全部使用隐藏进程，不弹 CMD / PowerShell 窗口。
+- 设置页新增“存储与目录规范”，透明显示软件可能使用的所有目录及生命周期。
+- v0.1.9 仍为只读版本：不会创建 DevEnv 自己的 Environments / downloads / cache / staging / logs 等目录，也不会修改 PATH、注册表或删除外部环境。
 
-## v0.1.8
+## 当前运行时可能产生的目录
 
-- 保持四个主页面：首页 / 已安装环境 / 安装新环境 / 设置
-- Rust 原生扫描 Python、Node.js、Java、PHP、Git、C/C++、CMake、Go、Rust、.NET
-- JAVA_HOME 等环境变量读取
-- PATH 重复项、失效项和多版本/多入口提示
-- Microsoft Store Python Alias 提示
-- 环境健康度与浅色/深色模式
-- 修复 Tauri Windows 图标资源
-- 项目版本号统一为 0.1.8
-- pnpm 统一为 12.4.1
-- Lucide Vue 迁移到 `@lucide/vue`
-- **源码根目录只保留一个 `jiuliu-build.bat`**
+Tauri / WebView2 为显示桌面 UI，Windows 上可能自动创建框架数据目录：
 
-> v0.1.8 不修改 PATH，不删除文件，不安装或卸载任何开发环境。
+```text
+%LOCALAPPDATA%\org.jiuliu.devenv
+```
 
-## Windows 构建依赖
+软件会在设置页明确显示该目录是否存在。除此之外，v0.1.9 的扫描器不会创建 Jiuliu DevEnv 自有数据目录。
 
-当前测试环境：
+## v0.2 规划目录
 
-1. Visual Studio Build Tools 2026
-   - MSVC x64/x86 Build Tools
-   - Windows 11 SDK
-2. Rust stable MSVC toolchain (`x86_64-pc-windows-msvc`)
-3. Node.js 24 LTS（包含 npm + Corepack）
-4. pnpm 12.4.1（构建脚本会通过 Corepack 自动准备）
-5. Windows 11 通常已包含 WebView2 Runtime
+```text
+%LOCALAPPDATA%\Jiuliu\DevEnv\
+├─ Environments\      # 托管 Runtime / Toolchain；可改到 D 盘
+├─ shims\             # PATH 未来只加入这一处
+├─ downloads\         # 官方包下载；默认安装成功后删除
+├─ cache\             # 可安全清空的元数据缓存
+├─ staging\           # 一次性解压/安装过渡目录
+├─ transactions\      # 修改与回滚记录
+└─ logs\              # 诊断与安装日志
+```
 
-## 一键构建
+原则：用到哪个目录才创建哪个目录；外部环境默认永不删除。
 
-解压源码后，直接双击：
+## 构建
+
+已安装 Node.js、pnpm、Rust、MSVC Build Tools 和 Windows SDK 后，直接双击：
 
 ```text
 jiuliu-build.bat
 ```
 
-它会依次：检查 Node / Rust / MSVC → 准备 pnpm → 安装依赖 → `pnpm tauri build` → 自动打开 NSIS 安装包目录。
+脚本会：
 
-## 输出位置
+1. 检查 Node / pnpm / Rust。
+2. `pnpm install`。
+3. 构建 release EXE。
+4. 检查 `%LOCALAPPDATA%\tauri\NSIS` 离线缓存。
+5. 缓存完整才打 NSIS Setup；缓存不完整则直接跳过，不反复联网下载。
+6. 输出到 `release-output`。
 
-程序本体：
-
-```text
-src-tauri\target\release\jiuliu-devenv.exe
-```
-
-NSIS 安装包：
-
-```text
-src-tauri\target\release\bundle\nsis\
-```
-
-## 后续方向
-
-v0.2 将开始加入 Provider 体系、官方版本列表、官方源下载、SHA256/签名校验、统一 Runtime 目录、Shim/版本切换，以及 Transaction/Undo 回滚。
-
-### v0.1.8 build fix
-
-pnpm 12 no longer reads `pnpm.onlyBuiltDependencies` from `package.json`. The project now stores this setting in `pnpm-workspace.yaml`, allowing the required `esbuild` postinstall script during a clean one-click build.
-
-### v0.1.8 build fix
-pnpm 12 no longer uses the old `onlyBuiltDependencies` configuration. The project now uses `allowBuilds: { esbuild: true }` in `pnpm-workspace.yaml` so a clean one-click build can install Vite/esbuild dependencies without interactive approval.
-
-### v0.1.8 build fix
-- Separate Tauri application compilation from NSIS packaging.
-- Always produce a usable Windows EXE first with `tauri build --no-bundle`.
-- NSIS bundling retries up to three times when GitHub downloads time out.
-- A failed NSIS download no longer discards a successfully built application EXE.
-- Build outputs are copied to the top-level `release-output` directory.

@@ -1,17 +1,18 @@
 @echo off
-setlocal EnableExtensions EnableDelayedExpansion
+setlocal EnableExtensions
 cd /d "%~dp0"
 color 07
-title Jiuliu Build - v0.1.8
+title Jiuliu Build - v0.1.9
 
 set "APP_EXE=%CD%\src-tauri\target\release\jiuliu-devenv.exe"
 set "OUTPUT_DIR=%CD%\release-output"
 set "NSIS_DIR=%CD%\src-tauri\target\release\bundle\nsis"
+set "TAURI_NSIS=%LOCALAPPDATA%\tauri\NSIS"
 
 if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%"
 
 echo ============================================================
-echo   Jiuliu DevEnv v0.1.8 - Release Builder
+echo   Jiuliu DevEnv v0.1.9 - Release Builder
 echo ============================================================
 echo.
 
@@ -41,63 +42,44 @@ echo [2/3] Building application executable...
 call pnpm tauri build --no-bundle
 if errorlevel 1 goto :failed
 if not exist "%APP_EXE%" goto :missing_exe
-copy /Y "%APP_EXE%" "%OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.8.exe" >nul
+copy /Y "%APP_EXE%" "%OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.9.exe" >nul
 if errorlevel 1 goto :failed
 echo [OK] Application executable created.
-echo     %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.8.exe
+echo     %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.9.exe
 echo.
 
-echo [3/3] Building NSIS installer...
-set /a BUNDLE_TRY=1
-
-:bundle_try
-echo [NSIS] Attempt !BUNDLE_TRY! of 3...
-rem Rebuild the plain executable before every bundle attempt because Tauri patches it during NSIS bundling.
-call pnpm tauri build --no-bundle
-if errorlevel 1 goto :bundle_retry_or_finish
+echo [3/3] Checking offline NSIS cache...
+if not exist "%TAURI_NSIS%\makensis.exe" goto :skip_nsis
+if not exist "%TAURI_NSIS%\Bin\makensis.exe" goto :skip_nsis
+if not exist "%TAURI_NSIS%\Include\MUI2.nsh" goto :skip_nsis
+if not exist "%TAURI_NSIS%\Stubs\lzma-x86-unicode" goto :skip_nsis
+if not exist "%TAURI_NSIS%\Plugins\x86-unicode\additional\nsis_tauri_utils.dll" goto :skip_nsis
+echo [OK] Offline NSIS cache found.
+echo [NSIS] Building installer without downloading NSIS tools...
 call pnpm tauri bundle --bundles nsis
-if not errorlevel 1 goto :bundle_success
+if errorlevel 1 goto :nsis_failed
+for %%F in ("%NSIS_DIR%\*.exe") do copy /Y "%%~fF" "%OUTPUT_DIR%\%%~nxF" >nul
+goto :success
 
-:bundle_retry_or_finish
-if !BUNDLE_TRY! GEQ 3 goto :bundle_network_failed
-set /a BUNDLE_TRY+=1
-echo [WARN] NSIS bundling failed. Retrying in 5 seconds...
-timeout /t 5 /nobreak >nul
-goto :bundle_try
+:skip_nsis
+echo [SKIP] Offline NSIS cache is incomplete or missing.
+echo        Application EXE is already built successfully.
+echo        Expected cache: %TAURI_NSIS%
+goto :success
 
-:bundle_success
-for %%F in ("%NSIS_DIR%\*.exe") do (
-  copy /Y "%%~fF" "%OUTPUT_DIR%\%%~nxF" >nul
-)
+:nsis_failed
+echo [WARN] NSIS installer bundling failed.
+echo        The application EXE is still valid and has been copied to release-output.
+goto :success
+
+:success
 echo.
 echo ============================================================
 echo   BUILD SUCCESS
 echo ============================================================
 echo.
-echo Application executable:
-echo   %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.8.exe
-echo.
-echo NSIS installer:
-for %%F in ("%OUTPUT_DIR%\*setup*.exe") do echo   %%~fF
-for %%F in ("%OUTPUT_DIR%\*.exe") do if /I not "%%~nxF"=="Jiuliu-DevEnv-v0.1.8.exe" echo   %%~fF
-start "" "%OUTPUT_DIR%"
-pause
-exit /b 0
-
-:bundle_network_failed
-echo.
-echo ============================================================
-echo   EXE BUILD SUCCESS - INSTALLER DOWNLOAD FAILED
-echo ============================================================
-echo.
-echo The application EXE was built successfully:
-echo   %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.8.exe
-echo.
-echo Only the NSIS installer step failed after 3 attempts.
-echo Tauri downloads NSIS tools from GitHub on the first bundle.
-echo This is usually a network or proxy timeout, not a code build error.
-echo You can run jiuliu-build.bat again later to retry the installer.
-echo.
+echo Output directory:
+echo   %OUTPUT_DIR%
 start "" "%OUTPUT_DIR%"
 pause
 exit /b 0
@@ -105,20 +87,17 @@ exit /b 0
 :missing_node
 echo.
 echo ERROR: Node.js was not found in PATH.
-echo Install Node.js LTS and open a new terminal.
 goto :failed
 
 :missing_pnpm
 echo.
 echo ERROR: pnpm was not found in PATH.
 echo Run: corepack enable
-echo Then open a new terminal and try again.
 goto :failed
 
 :missing_rust
 echo.
 echo ERROR: Rust or Cargo was not found in PATH.
-echo Install Rust using rustup with the MSVC toolchain.
 goto :failed
 
 :missing_exe
