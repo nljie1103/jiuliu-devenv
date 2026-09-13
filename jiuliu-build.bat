@@ -1,11 +1,17 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 color 07
-title Jiuliu Build - v0.1.6
+title Jiuliu Build - v0.1.7
+
+set "APP_EXE=%CD%\src-tauri\target\release\jiuliu-devenv.exe"
+set "OUTPUT_DIR=%CD%\release-output"
+set "NSIS_DIR=%CD%\src-tauri\target\release\bundle\nsis"
+
+if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%"
 
 echo ============================================================
-echo   Jiuliu DevEnv v0.1.6 - Release Builder
+echo   Jiuliu DevEnv v0.1.7 - Release Builder
 echo ============================================================
 echo.
 
@@ -26,27 +32,73 @@ rustc --version || goto :failed
 cargo --version || goto :failed
 echo.
 
-echo [1/2] Installing project dependencies...
+echo [1/3] Installing project dependencies...
 call pnpm install
 if errorlevel 1 goto :failed
 echo.
 
-echo [2/2] Building Windows release...
-call pnpm tauri build
+echo [2/3] Building application executable...
+call pnpm tauri build --no-bundle
 if errorlevel 1 goto :failed
+if not exist "%APP_EXE%" goto :missing_exe
+copy /Y "%APP_EXE%" "%OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.7.exe" >nul
+if errorlevel 1 goto :failed
+echo [OK] Application executable created.
+echo     %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.7.exe
 echo.
 
+echo [3/3] Building NSIS installer...
+set /a BUNDLE_TRY=1
+
+:bundle_try
+echo [NSIS] Attempt !BUNDLE_TRY! of 3...
+rem Rebuild the plain executable before every bundle attempt because Tauri patches it during NSIS bundling.
+call pnpm tauri build --no-bundle
+if errorlevel 1 goto :bundle_retry_or_finish
+call pnpm tauri bundle --bundles nsis
+if not errorlevel 1 goto :bundle_success
+
+:bundle_retry_or_finish
+if !BUNDLE_TRY! GEQ 3 goto :bundle_network_failed
+set /a BUNDLE_TRY+=1
+echo [WARN] NSIS bundling failed. Retrying in 5 seconds...
+timeout /t 5 /nobreak >nul
+goto :bundle_try
+
+:bundle_success
+for %%F in ("%NSIS_DIR%\*.exe") do (
+  copy /Y "%%~fF" "%OUTPUT_DIR%\%%~nxF" >nul
+)
+echo.
 echo ============================================================
 echo   BUILD SUCCESS
 echo ============================================================
 echo.
-echo App executable:
-echo   %CD%\src-tauri\target\release\jiuliu-devenv.exe
+echo Application executable:
+echo   %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.7.exe
 echo.
-echo Installer directory:
-echo   %CD%\src-tauri\target\release\bundle\nsis
+echo NSIS installer:
+for %%F in ("%OUTPUT_DIR%\*setup*.exe") do echo   %%~fF
+for %%F in ("%OUTPUT_DIR%\*.exe") do if /I not "%%~nxF"=="Jiuliu-DevEnv-v0.1.7.exe" echo   %%~fF
+start "" "%OUTPUT_DIR%"
+pause
+exit /b 0
+
+:bundle_network_failed
 echo.
-if exist "%CD%\src-tauri\target\release\bundle\nsis" start "" "%CD%\src-tauri\target\release\bundle\nsis"
+echo ============================================================
+echo   EXE BUILD SUCCESS - INSTALLER DOWNLOAD FAILED
+echo ============================================================
+echo.
+echo The application EXE was built successfully:
+echo   %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.7.exe
+echo.
+echo Only the NSIS installer step failed after 3 attempts.
+echo Tauri downloads NSIS tools from GitHub on the first bundle.
+echo This is usually a network or proxy timeout, not a code build error.
+echo You can run jiuliu-build.bat again later to retry the installer.
+echo.
+start "" "%OUTPUT_DIR%"
 pause
 exit /b 0
 
@@ -67,6 +119,12 @@ goto :failed
 echo.
 echo ERROR: Rust or Cargo was not found in PATH.
 echo Install Rust using rustup with the MSVC toolchain.
+goto :failed
+
+:missing_exe
+echo.
+echo ERROR: Tauri reported success but the application EXE was not found:
+echo   %APP_EXE%
 goto :failed
 
 :failed

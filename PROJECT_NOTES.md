@@ -1,4 +1,4 @@
-# v0.1.6 设计说明
+# v0.1.7 设计说明
 
 ## 产品结构
 
@@ -41,21 +41,24 @@ Provider 应至少具有：
 在 Transaction/Undo 完成前，不允许 UI 提供真实的一键清理操作。
 
 
-## v0.1.6 build script fix
+## v0.1.7 build script fix
 
 - `jiuliu-build.bat` is now ASCII-only and uses Windows CRLF line endings.
 - Removed fragile `vswhere` parsing from the batch file; Cargo/Tauri performs the authoritative toolchain check.
 - The source package contains exactly one `.bat` file.
 
 
-## v0.1.6
+## v0.1.7
 - Fixed Windows batch control flow: `pnpm` resolves to `pnpm.CMD`, so checks now use `call pnpm --version` to return control to `jiuliu-build.bat`.
 
-## v0.1.6
+## v0.1.7
 
 - Move `onlyBuiltDependencies` from the deprecated `package.json#pnpm` field to `pnpm-workspace.yaml` for pnpm 12.
 - Explicitly allow the `esbuild` install script so a clean checkout can be built by double-clicking `jiuliu-build.bat` without running `pnpm approve-builds` manually.
 
-## v0.1.6 build fix
+## v0.1.7 build fix
 - pnpm 12 uses `allowBuilds` as the preferred build-script allowlist.
 - `pnpm-workspace.yaml` now explicitly allows `esbuild` to run its required postinstall script.
+
+## v0.1.7
+The release builder now treats application compilation and installer packaging as separate stages. This avoids reporting the whole build as failed when Tauri's first-run NSIS tool download times out. The plain executable is copied to `release-output` before installer bundling, and NSIS is retried up to three times.
