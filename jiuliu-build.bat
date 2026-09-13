@@ -2,7 +2,7 @@
 setlocal EnableExtensions EnableDelayedExpansion
 cd /d "%~dp0"
 color 07
-title Jiuliu Build - v0.1.7
+title Jiuliu Build - v0.1.8
 
 set "APP_EXE=%CD%\src-tauri\target\release\jiuliu-devenv.exe"
 set "OUTPUT_DIR=%CD%\release-output"
@@ -11,7 +11,7 @@ set "NSIS_DIR=%CD%\src-tauri\target\release\bundle\nsis"
 if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%"
 
 echo ============================================================
-echo   Jiuliu DevEnv v0.1.7 - Release Builder
+echo   Jiuliu DevEnv v0.1.8 - Release Builder
 echo ============================================================
 echo.
 
@@ -41,10 +41,10 @@ echo [2/3] Building application executable...
 call pnpm tauri build --no-bundle
 if errorlevel 1 goto :failed
 if not exist "%APP_EXE%" goto :missing_exe
-copy /Y "%APP_EXE%" "%OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.7.exe" >nul
+copy /Y "%APP_EXE%" "%OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.8.exe" >nul
 if errorlevel 1 goto :failed
 echo [OK] Application executable created.
-echo     %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.7.exe
+echo     %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.8.exe
 echo.
 
 echo [3/3] Building NSIS installer...
@@ -75,11 +75,11 @@ echo   BUILD SUCCESS
 echo ============================================================
 echo.
 echo Application executable:
-echo   %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.7.exe
+echo   %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.8.exe
 echo.
 echo NSIS installer:
 for %%F in ("%OUTPUT_DIR%\*setup*.exe") do echo   %%~fF
-for %%F in ("%OUTPUT_DIR%\*.exe") do if /I not "%%~nxF"=="Jiuliu-DevEnv-v0.1.7.exe" echo   %%~fF
+for %%F in ("%OUTPUT_DIR%\*.exe") do if /I not "%%~nxF"=="Jiuliu-DevEnv-v0.1.8.exe" echo   %%~fF
 start "" "%OUTPUT_DIR%"
 pause
 exit /b 0
@@ -91,7 +91,7 @@ echo   EXE BUILD SUCCESS - INSTALLER DOWNLOAD FAILED
 echo ============================================================
 echo.
 echo The application EXE was built successfully:
-echo   %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.7.exe
+echo   %OUTPUT_DIR%\Jiuliu-DevEnv-v0.1.8.exe
 echo.
 echo Only the NSIS installer step failed after 3 attempts.
 echo Tauri downloads NSIS tools from GitHub on the first bundle.

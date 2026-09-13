@@ -69,6 +69,14 @@ function familyIssues(family: string) {
   return report.value?.issues.filter((issue) => issue.family === family && issue.level !== 'info') ?? []
 }
 
+function preferredItem(items: ToolInstallation[]) {
+  return items.find((item) => {
+    const executable = item.executable.toLowerCase()
+    const version = item.version.toLowerCase()
+    return !executable.includes('\\microsoft\\windowsapps\\') && !version.includes('not found')
+  }) ?? items[0]
+}
+
 async function scan() {
   scanning.value = true
   scanError.value = ''
@@ -128,7 +136,7 @@ onMounted(() => {
         </nav>
 
         <div class="border-t border-border p-2">
-          <div v-if="!collapsed" class="px-3 py-2 text-[11px] text-muted-foreground">v0.1.7 · 只读扫描版</div>
+          <div v-if="!collapsed" class="px-3 py-2 text-[11px] text-muted-foreground">v0.1.8 · 只读扫描版</div>
         </div>
       </aside>
 
@@ -207,7 +215,7 @@ onMounted(() => {
                         {{ familyIssues(group.family).length ? '需检查' : '正常' }}
                       </AppBadge>
                     </div>
-                    <p class="mt-1 truncate text-xs text-muted-foreground">{{ group.items[0]?.version || '版本未知' }}</p>
+                    <p class="mt-1 truncate text-xs text-muted-foreground">{{ preferredItem(group.items)?.version || '版本未知' }}</p>
                     <p class="mt-4 text-xs text-muted-foreground">发现 {{ group.items.length }} 个可执行入口</p>
                   </div>
                 </div>

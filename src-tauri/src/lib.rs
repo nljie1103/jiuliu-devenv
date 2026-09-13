@@ -7,6 +7,21 @@ use std::{
     process::Command,
 };
 
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+fn hidden_command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ToolInstallation {
@@ -71,7 +86,7 @@ const TOOLS: &[ToolSpec] = &[
 ];
 
 fn run_command_version(path: &str, args: &[&str]) -> String {
-    let output = match Command::new(path).args(args).output() {
+    let output = match hidden_command(path).args(args).output() {
         Ok(output) => output,
         Err(_) => return String::new(),
     };
@@ -89,7 +104,7 @@ fn run_command_version(path: &str, args: &[&str]) -> String {
 }
 
 fn where_paths(executable: &str) -> Vec<String> {
-    let output = match Command::new("where.exe").arg(executable).output() {
+    let output = match hidden_command("where.exe").arg(executable).output() {
         Ok(output) if output.status.success() => output,
         _ => return Vec::new(),
     };
