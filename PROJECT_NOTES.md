@@ -1,4 +1,4 @@
-# v0.1.2 设计说明
+# v0.1.3 设计说明
 
 ## 产品结构
 
@@ -39,3 +39,10 @@ Provider 应至少具有：
 - uninstall
 
 在 Transaction/Undo 完成前，不允许 UI 提供真实的一键清理操作。
+
+
+## v0.1.3 build script fix
+
+- `jiuliu-build.bat` is now ASCII-only and uses Windows CRLF line endings.
+- Removed fragile `vswhere` parsing from the batch file; Cargo/Tauri performs the authoritative toolchain check.
+- The source package contains exactly one `.bat` file.
