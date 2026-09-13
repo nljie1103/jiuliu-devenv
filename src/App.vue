@@ -11,16 +11,21 @@ import {
   FolderCog,
   HardDrive,
   Home,
+  ListRestart,
+  MoveRight,
   Menu,
   MonitorCog,
   Moon,
   PackagePlus,
   RefreshCw,
   ServerCog,
+  ShieldAlert,
+  ShieldCheck,
   Settings,
   Sparkles,
   Sun,
   SquareTerminal,
+  Trash2,
   Wrench,
   X,
 } from '@lucide/vue'
@@ -28,7 +33,7 @@ import AppBadge from '@/components/ui/AppBadge.vue'
 import AppButton from '@/components/ui/AppButton.vue'
 import AppCard from '@/components/ui/AppCard.vue'
 import RuntimeIcon from '@/components/RuntimeIcon.vue'
-import type { CategoryId, ScanReport, ToolInstallation } from '@/types/environment'
+import type { CategoryId, ManagementAction, ManagementCapabilities, ManagementPlan, ManagementRequest, OperationResult, ScanReport, ToolInstallation } from '@/types/environment'
 
 type Page = 'home' | 'installed' | 'install' | 'settings'
 type GroupedEnvironment = { family: string; category: CategoryId; items: ToolInstallation[] }
@@ -42,6 +47,17 @@ const dark = ref(window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? 
 const installedCategory = ref<CategoryId>('runtime')
 const installCategory = ref<CategoryId>('runtime')
 const selectedFamily = ref<string | null>(null)
+const selectedInstallation = ref<ToolInstallation | null>(null)
+const capabilities = ref<ManagementCapabilities | null>(null)
+const managementPlan = ref<ManagementPlan | null>(null)
+const managementAction = ref<ManagementAction | null>(null)
+const managementBusy = ref(false)
+const managementError = ref('')
+const operationResult = ref<OperationResult | null>(null)
+const migrationTarget = ref('')
+const interactiveFallback = ref(true)
+const storageBusy = ref(false)
+const storageMessage = ref('')
 
 const nav = [
   { id: 'home' as const, label: '首页', icon: Home },
@@ -217,6 +233,106 @@ async function scan() {
   }
 }
 
+
+function actionableItem(item: ToolInstallation) {
+  return !['alias', 'companion', 'alternate', 'runtime-component'].includes(item.entryType)
+}
+
+function ownershipLabel(value?: string) {
+  const labels: Record<string, string> = { managed: 'DevEnv 托管', external: '外部安装', system: '系统组件', unknown: '未知来源' }
+  return labels[value ?? 'unknown'] ?? value ?? '未知来源'
+}
+
+function uninstallStrategyLabel(value?: string) {
+  const labels: Record<string, string> = {
+    managed: 'DevEnv 托管', msi: 'Windows Installer (MSI)', 'quiet-uninstall': '官方静默卸载', 'uninstall-string': '官方卸载器',
+    appx: 'Microsoft Store / AppX', portable: '便携式环境', none: '未识别',
+  }
+  return labels[value ?? 'none'] ?? value ?? '未识别'
+}
+
+async function openManagement(item: ToolInstallation) {
+  selectedInstallation.value = item
+  capabilities.value = null
+  managementPlan.value = null
+  managementAction.value = null
+  managementError.value = ''
+  operationResult.value = null
+  migrationTarget.value = ''
+  try {
+    capabilities.value = await invoke<ManagementCapabilities>('get_management_capabilities', { installation: item })
+  } catch (error) {
+    managementError.value = String(error)
+  }
+}
+
+function closeManagement() {
+  selectedInstallation.value = null
+  capabilities.value = null
+  managementPlan.value = null
+  managementAction.value = null
+  managementError.value = ''
+  operationResult.value = null
+  migrationTarget.value = ''
+}
+
+async function prepareManagement(action: ManagementAction) {
+  if (!selectedInstallation.value) return
+  managementAction.value = action
+  managementError.value = ''
+  operationResult.value = null
+  managementBusy.value = true
+  try {
+    const request: ManagementRequest = {
+      action,
+      installation: selectedInstallation.value,
+      targetPath: action === 'migrate' ? migrationTarget.value.trim() : null,
+      interactiveFallback: interactiveFallback.value,
+    }
+    managementPlan.value = await invoke<ManagementPlan>('get_management_plan', { request })
+  } catch (error) {
+    managementError.value = String(error)
+  } finally {
+    managementBusy.value = false
+  }
+}
+
+async function executeManagement() {
+  if (!selectedInstallation.value || !managementAction.value || !managementPlan.value?.supported) return
+  managementError.value = ''
+  operationResult.value = null
+  managementBusy.value = true
+  try {
+    const request: ManagementRequest = {
+      action: managementAction.value,
+      installation: selectedInstallation.value,
+      targetPath: managementAction.value === 'migrate' ? migrationTarget.value.trim() : null,
+      interactiveFallback: interactiveFallback.value,
+    }
+    operationResult.value = await invoke<OperationResult>('execute_management_action', { request })
+    if (operationResult.value.needsRescan) await scan()
+  } catch (error) {
+    managementError.value = String(error)
+  } finally {
+    managementBusy.value = false
+  }
+}
+
+
+async function purgeQuarantine() {
+  storageBusy.value = true
+  storageMessage.value = ''
+  try {
+    const result = await invoke<OperationResult>('purge_quarantine')
+    storageMessage.value = [result.message, ...result.details].join(' ')
+    await scan()
+  } catch (error) {
+    storageMessage.value = String(error)
+  } finally {
+    storageBusy.value = false
+  }
+}
+
 function setDark(value: boolean) {
   dark.value = value
   document.documentElement.classList.toggle('dark', value)
@@ -248,7 +364,7 @@ onMounted(() => {
         </nav>
 
         <div class="border-t border-border p-2">
-          <div v-if="!collapsed" class="px-3 py-2 text-[11px] text-muted-foreground">v0.1.9 · 资产扫描版</div>
+          <div v-if="!collapsed" class="px-3 py-2 text-[11px] text-muted-foreground">v0.2.0 · 生命周期管理基础版</div>
         </div>
       </aside>
 
@@ -370,11 +486,11 @@ onMounted(() => {
               </AppCard>
             </div>
 
-            <AppCard v-else class="mt-3 p-10 text-center"><component :is="categories.find((item) => item.id === installedCategory)?.icon ?? Boxes" class="mx-auto h-7 w-7 text-muted-foreground" /><p class="mt-3 text-sm font-medium">当前分类暂无已识别资产</p><p class="mt-1 text-xs text-muted-foreground">v0.1.9 已扩大扫描范围，后续仍会继续补充更多应用识别规则。</p></AppCard>
+            <AppCard v-else class="mt-3 p-10 text-center"><component :is="categories.find((item) => item.id === installedCategory)?.icon ?? Boxes" class="mx-auto h-7 w-7 text-muted-foreground" /><p class="mt-3 text-sm font-medium">当前分类暂无已识别资产</p><p class="mt-1 text-xs text-muted-foreground">v0.2.0 已扩大扫描范围，后续仍会继续补充更多应用识别规则。</p></AppCard>
           </template>
 
           <template v-else-if="page === 'install'">
-            <div class="mb-5 flex items-end justify-between gap-4"><div><h2 class="text-lg font-semibold">安装新环境</h2><p class="mt-1 text-sm text-muted-foreground">安装与已安装页面使用完全相同的六大分类；真正写入系统将在 v0.2 接入事务与回滚。</p></div><AppBadge variant="outline">Preview</AppBadge></div>
+            <div class="mb-5 flex items-end justify-between gap-4"><div><h2 class="text-lg font-semibold">安装新环境</h2><p class="mt-1 text-sm text-muted-foreground">安装与已安装页面使用完全相同的六大分类；当前版本先完善生命周期管理，官方安装 Provider 将逐项接入。</p></div><AppBadge variant="outline">Preview</AppBadge></div>
 
             <div class="grid gap-2 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
               <button v-for="category in categories" :key="category.id" type="button" class="min-w-0 rounded-xl border p-3 text-left transition-colors" :class="installCategory === category.id ? 'border-foreground/20 bg-accent text-accent-foreground' : 'border-border bg-card hover:bg-accent/50'" @click="installCategory = category.id">
@@ -388,19 +504,19 @@ onMounted(() => {
               <AppCard v-for="item in filteredCatalog" :key="item.family" class="flex min-h-44 flex-col p-5">
                 <div class="flex items-center justify-between"><RuntimeIcon :family="item.family" /><AppBadge variant="secondary">{{ item.status }}</AppBadge></div>
                 <h3 class="mt-4 font-medium">{{ item.family }}</h3><p class="mt-2 flex-1 text-xs leading-5 text-muted-foreground">{{ item.description }}</p>
-                <AppButton class="mt-4 w-full" variant="outline" disabled><Download class="h-4 w-4" />{{ item.status === 'v0.2' ? 'v0.2 开放安装' : '后续接入' }}</AppButton>
+                <AppButton class="mt-4 w-full" variant="outline" disabled><Download class="h-4 w-4" />{{ item.status === 'v0.2' ? 'Provider 开发中' : '后续接入' }}</AppButton>
               </AppCard>
             </div>
           </template>
 
           <template v-else>
-            <div class="mb-5"><h2 class="text-lg font-semibold">设置</h2><p class="mt-1 text-sm text-muted-foreground">目录必须透明、可解释、有生命周期。v0.1.9 仍然不创建 DevEnv 托管环境目录。</p></div>
+            <div class="mb-5"><h2 class="text-lg font-semibold">设置</h2><p class="mt-1 text-sm text-muted-foreground">目录必须透明、可解释、有生命周期。只有真正执行管理写操作时才按需创建 transactions；其余目录仍保持按需创建。</p></div>
 
             <AppCard class="p-5">
               <div class="flex items-start gap-3">
                 <HardDrive class="mt-0.5 h-5 w-5 text-muted-foreground" />
-                <div class="min-w-0 flex-1"><p class="font-medium">存储与目录规范</p><p class="mt-1 text-xs leading-5 text-muted-foreground">未来所有 DevEnv 自有数据只允许进入一个应用数据根目录；托管环境、下载、缓存和过渡目录都有固定职责。外部环境默认永不删除。</p></div>
-                <AppBadge variant="success">v0.1.9 只读</AppBadge>
+                <div class="min-w-0 flex-1"><p class="font-medium">存储与目录规范</p><p class="mt-1 text-xs leading-5 text-muted-foreground">所有 DevEnv 自有数据只允许进入一个应用数据根目录；托管环境、下载、缓存和过渡目录都有固定职责。外部环境默认不做模糊删除。</p></div>
+                <AppBadge variant="success">按需写入</AppBadge>
               </div>
               <div class="mt-4 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
                 <div v-for="item in report?.storagePaths ?? []" :key="item.id" class="rounded-lg border border-border p-4">
@@ -412,12 +528,15 @@ onMounted(() => {
             </AppCard>
 
             <div class="mt-4 grid gap-4 lg:grid-cols-3">
-              <AppCard class="p-5"><FolderCog class="h-5 w-5 text-muted-foreground" /><p class="mt-3 font-medium">环境安装目录</p><p class="mt-1 text-xs leading-5 text-muted-foreground">默认规划：%LOCALAPPDATA%\Jiuliu\DevEnv\Environments。v0.2 将允许改到 D 盘；只有真正安装环境时才创建。</p></AppCard>
+              <AppCard class="p-5"><FolderCog class="h-5 w-5 text-muted-foreground" /><p class="mt-3 font-medium">环境安装目录</p><p class="mt-1 text-xs leading-5 text-muted-foreground">默认规划：%LOCALAPPDATA%\Jiuliu\DevEnv\Environments。后续 Provider 安装页会允许改到 D 盘；只有真正安装托管环境时才创建。</p></AppCard>
               <AppCard class="p-5"><Wrench class="h-5 w-5 text-muted-foreground" /><p class="mt-3 font-medium">下载与过渡目录</p><p class="mt-1 text-xs leading-5 text-muted-foreground">downloads 默认安装成功后删除安装包；staging 无论成功或失败都清理；cache 可随时清空且不能影响已安装环境。</p></AppCard>
-              <AppCard class="p-5"><CheckCircle2 class="h-5 w-5 text-emerald-500" /><p class="mt-3 font-medium">安全边界</p><p class="mt-1 text-xs leading-5 text-muted-foreground">DevEnv 不拥有的文件与目录默认永不删除。未来修改 PATH / 环境变量前必须展示变更清单并创建回滚记录。</p></AppCard>
+              <AppCard class="p-5"><CheckCircle2 class="h-5 w-5 text-emerald-500" /><p class="mt-3 font-medium">安全边界</p><p class="mt-1 text-xs leading-5 text-muted-foreground">DevEnv 不拥有的文件与目录默认不做模糊删除。任何 PATH / 环境变量、迁移或卸载操作都会先展示计划并创建 transaction 记录。</p></AppCard>
             </div>
 
-            <AppCard class="mt-4 p-5"><p class="font-medium">外观</p><p class="mt-1 text-xs text-muted-foreground">主题状态当前只保存在本次运行内，不额外写配置文件。</p><div class="mt-4 flex gap-2"><AppButton :variant="!dark ? 'default' : 'outline'" size="sm" @click="setDark(false)"><Sun class="h-4 w-4" />浅色</AppButton><AppButton :variant="dark ? 'default' : 'outline'" size="sm" @click="setDark(true)"><Moon class="h-4 w-4" />深色</AppButton></div></AppCard>
+            <div class="mt-4 grid gap-4 lg:grid-cols-2">
+              <AppCard class="p-5"><p class="font-medium">事务与隔离区</p><p class="mt-1 text-xs leading-5 text-muted-foreground">卸载/迁移时，为了避免误删，旧目录可能先进入 transactions/quarantine。确认无需恢复后可以一键释放空间；transaction.json 会保留作为操作记录。</p><div class="mt-4 flex items-center gap-3"><AppButton variant="outline" size="sm" :disabled="storageBusy" @click="purgeQuarantine"><Trash2 class="h-4 w-4" />{{ storageBusy ? '正在清理…' : '清理隔离区' }}</AppButton><span v-if="storageMessage" class="text-xs text-muted-foreground">{{ storageMessage }}</span></div></AppCard>
+              <AppCard class="p-5"><p class="font-medium">外观</p><p class="mt-1 text-xs text-muted-foreground">主题状态当前只保存在本次运行内，不额外写配置文件。</p><div class="mt-4 flex gap-2"><AppButton :variant="!dark ? 'default' : 'outline'" size="sm" @click="setDark(false)"><Sun class="h-4 w-4" />浅色</AppButton><AppButton :variant="dark ? 'default' : 'outline'" size="sm" @click="setDark(true)"><Moon class="h-4 w-4" />深色</AppButton></div></AppCard>
+            </div>
           </template>
         </div>
       </main>
@@ -439,8 +558,96 @@ onMounted(() => {
               </div>
               <div class="mt-3 break-all rounded-md bg-muted/50 px-3 py-2 font-mono text-[11px] text-muted-foreground">{{ item.executable || '路径未提供' }}</div>
               <p v-if="item.note" class="mt-2 text-xs leading-5 text-muted-foreground">{{ item.note }}</p>
+              <div class="mt-4 flex justify-end">
+                <AppButton v-if="actionableItem(item)" variant="outline" size="sm" @click="openManagement(item)"><Wrench class="h-3.5 w-3.5" />管理</AppButton>
+                <span v-else class="text-[11px] text-muted-foreground">该记录由主环境统一管理</span>
+              </div>
             </div>
           </div>
+        </div>
+      </AppCard>
+    </div>
+
+    <div v-if="selectedInstallation" class="fixed inset-0 z-[60] flex items-center justify-center bg-black/45 p-5" @click.self="closeManagement">
+      <AppCard class="max-h-[88vh] w-full max-w-5xl overflow-hidden shadow-2xl">
+        <div class="flex items-center gap-3 border-b border-border p-5">
+          <RuntimeIcon :family="selectedInstallation.family" />
+          <div class="min-w-0 flex-1">
+            <div class="flex flex-wrap items-center gap-2"><h3 class="font-semibold">管理 {{ selectedInstallation.family }}</h3><AppBadge variant="secondary">{{ selectedInstallation.version }}</AppBadge></div>
+            <p class="mt-1 truncate font-mono text-[11px] text-muted-foreground">{{ selectedInstallation.executable }}</p>
+          </div>
+          <AppButton variant="ghost" size="icon" aria-label="关闭管理" @click="closeManagement"><X class="h-4 w-4" /></AppButton>
+        </div>
+
+        <div class="max-h-[74vh] overflow-y-auto p-5">
+          <div v-if="managementError" class="mb-4 rounded-lg border border-red-500/20 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-400">{{ managementError }}</div>
+          <div v-if="operationResult" class="mb-4 rounded-lg border border-emerald-500/20 bg-emerald-500/10 p-4">
+            <div class="flex items-center gap-2 text-sm font-medium"><CheckCircle2 class="h-4 w-4 text-emerald-500" />{{ operationResult.message }}</div>
+            <ul class="mt-2 space-y-1 text-xs text-muted-foreground"><li v-for="detail in operationResult.details" :key="detail">• {{ detail }}</li></ul>
+            <p v-if="operationResult.transactionPath" class="mt-2 break-all font-mono text-[10px] text-muted-foreground">事务记录：{{ operationResult.transactionPath }}</p>
+          </div>
+
+          <div v-if="!capabilities" class="py-12 text-center text-sm text-muted-foreground">正在分析安装类型与可管理能力…</div>
+          <template v-else>
+            <div class="grid gap-3 lg:grid-cols-3">
+              <div class="rounded-xl border border-border p-4">
+                <div class="flex items-center justify-between"><span class="text-sm font-medium">所有权</span><AppBadge variant="outline">{{ ownershipLabel(capabilities.ownership) }}</AppBadge></div>
+                <p class="mt-3 break-all font-mono text-[11px] text-muted-foreground">{{ capabilities.installRoot || '未识别安装根目录' }}</p>
+              </div>
+              <div class="rounded-xl border border-border p-4">
+                <div class="flex items-center justify-between"><span class="text-sm font-medium">卸载策略</span><AppBadge variant="outline">{{ uninstallStrategyLabel(capabilities.uninstallStrategy) }}</AppBadge></div>
+                <p class="mt-3 text-xs leading-5 text-muted-foreground">优先静默卸载；无法可靠静默时才回退官方卸载界面。</p>
+              </div>
+              <div class="rounded-xl border border-border p-4">
+                <div class="flex items-center justify-between"><span class="text-sm font-medium">迁移方式</span><AppBadge variant="outline">{{ capabilities.migrateMode === 'move' ? '真实目录迁移' : capabilities.migrateMode === 'reinstall' ? '需重装迁移' : '不可迁移' }}</AppBadge></div>
+                <p class="mt-3 text-xs leading-5 text-muted-foreground">{{ capabilities.note || '当前未发现额外限制。' }}</p>
+              </div>
+            </div>
+
+            <div class="mt-5 grid gap-4 lg:grid-cols-2">
+              <section class="rounded-xl border border-border p-4">
+                <div class="flex items-center gap-2"><ShieldCheck class="h-4 w-4" /><h4 class="text-sm font-semibold">系统环境</h4></div>
+                <p class="mt-1 text-xs leading-5 text-muted-foreground">只调整 PATH，不移动或删除环境本体。系统级操作会触发一次 UAC。</p>
+                <div class="mt-4 grid grid-cols-2 gap-2">
+                  <AppButton variant="outline" size="sm" :disabled="!capabilities.canAddUserPath" @click="prepareManagement('add-user-path')">添加用户 PATH</AppButton>
+                  <AppButton variant="outline" size="sm" :disabled="!capabilities.canRemoveUserPath" @click="prepareManagement('remove-user-path')">移除用户 PATH</AppButton>
+                  <AppButton variant="outline" size="sm" :disabled="!capabilities.canAddSystemPath" @click="prepareManagement('add-system-path')">添加系统 PATH</AppButton>
+                  <AppButton variant="outline" size="sm" :disabled="!capabilities.canRemoveSystemPath" @click="prepareManagement('remove-system-path')">移除系统 PATH</AppButton>
+                </div>
+              </section>
+
+              <section class="rounded-xl border border-border p-4">
+                <div class="flex items-center gap-2"><MoveRight class="h-4 w-4" /><h4 class="text-sm font-semibold">迁移安装位置</h4></div>
+                <p class="mt-1 text-xs leading-5 text-muted-foreground">只有确认可重定位的便携式 / DevEnv 托管环境才直接搬目录；安装器型环境不会暴力移动。</p>
+                <input v-model="migrationTarget" type="text" class="mt-3 h-9 w-full rounded-md border border-border bg-background px-3 text-sm outline-none focus:ring-2 focus:ring-ring" placeholder="例如 D:\JiuliuDevEnv\Environments\php\8.3" />
+                <AppButton class="mt-2 w-full" variant="outline" size="sm" :disabled="!capabilities.canMigrate || !migrationTarget.trim()" @click="prepareManagement('migrate')"><MoveRight class="h-3.5 w-3.5" />迁移</AppButton>
+              </section>
+            </div>
+
+            <section class="mt-4 rounded-xl border border-border p-4">
+              <div class="flex items-center gap-2"><ListRestart class="h-4 w-4" /><h4 class="text-sm font-semibold">生命周期</h4></div>
+              <div class="mt-3 grid gap-2 sm:grid-cols-3">
+                <AppButton variant="outline" :disabled="!capabilities.canReinstall" @click="prepareManagement('reinstall')"><ListRestart class="h-4 w-4" />重新安装</AppButton>
+                <AppButton variant="outline" :disabled="!capabilities.canUninstall" @click="prepareManagement('uninstall')"><Trash2 class="h-4 w-4" />一键卸载</AppButton>
+                <AppButton variant="destructive" :disabled="!capabilities.canCleanUninstall" @click="prepareManagement('clean-uninstall')"><ShieldAlert class="h-4 w-4" />彻底卸载</AppButton>
+              </div>
+              <label class="mt-3 flex items-center gap-2 text-xs text-muted-foreground"><input v-model="interactiveFallback" type="checkbox" class="h-4 w-4" />静默卸载失败时，允许自动打开官方卸载界面</label>
+            </section>
+
+            <section v-if="managementPlan" class="mt-5 rounded-xl border border-border bg-muted/20 p-4">
+              <div class="flex flex-wrap items-start justify-between gap-3">
+                <div><div class="flex items-center gap-2"><h4 class="font-semibold">{{ managementPlan.title }}</h4><AppBadge :variant="managementPlan.supported ? 'success' : 'warning'">{{ managementPlan.supported ? '可执行' : '暂不支持' }}</AppBadge><AppBadge v-if="managementPlan.requiresAdmin" variant="warning">需要管理员权限</AppBadge></div><p class="mt-1 text-xs leading-5 text-muted-foreground">{{ managementPlan.summary }}</p></div>
+                <AppButton v-if="managementPlan.supported" :disabled="managementBusy" @click="executeManagement">{{ managementBusy ? '正在执行…' : '确认执行' }}</AppButton>
+              </div>
+              <div class="mt-4 space-y-2">
+                <div v-for="(item, index) in managementPlan.steps" :key="index" class="flex gap-3 rounded-lg border border-border bg-background p-3">
+                  <span class="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-muted text-[11px] font-medium">{{ index + 1 }}</span>
+                  <div><p class="text-sm font-medium">{{ item.title }}</p><p class="mt-1 text-xs leading-5 text-muted-foreground">{{ item.detail }}</p></div>
+                </div>
+              </div>
+              <div v-if="managementPlan.warnings.length" class="mt-3 rounded-lg border border-amber-500/20 bg-amber-500/10 p-3 text-xs leading-5 text-amber-700 dark:text-amber-300"><p v-for="warning in managementPlan.warnings" :key="warning">• {{ warning }}</p></div>
+            </section>
+          </template>
         </div>
       </AppCard>
     </div>

@@ -1,56 +1,33 @@
-# v0.1.9 Product Notes
+# v0.2.0 开发说明
 
-## Product boundary
+## 产品阶段
 
-Jiuliu DevEnv is a Windows developer-environment asset manager, not only a language runtime manager.
+v0.1.x：开发资产扫描器。
 
-Six top-level asset categories:
+v0.2.0：Environment Lifecycle Manager 基础版。
 
-1. Runtime
-2. Toolchain
-3. IDE / Editor
-4. AI Development Tools
-5. Base Development Tools
-6. Services & SDK
+## 生命周期原则
 
-The left sidebar remains only Home / Installed / Install / Settings. Categories live inside Installed and Install pages.
+- DevEnv 自己安装的环境：可完整记录文件、PATH、环境变量、注册表与事务，未来实现最完整的安装 / 重装 / 迁移 / 卸载 / 回滚。
+- 外部环境：先识别安装类型和卸载策略，再决定能力；绝不默认拥有外部文件。
+- 无法可靠静默卸载：允许用户选择回退官方卸载器，官方卸载结束后 DevEnv 再做高置信度残留处理。
+- 复杂安装器型软件：不得直接 Move 文件夹伪装成迁移。
 
-## Data model
+## v0.2.0 真实写操作
 
-Category -> Product family -> records.
+- 用户 PATH：直接通过 Windows Environment API（PowerShell / .NET）修改。
+- 系统 PATH：按操作创建临时事务脚本并通过 UAC 提权；执行后删除临时脚本。
+- 迁移：仅对明确可重定位的 portable 环境开放。
+- 卸载：MSI / AppX / QuietUninstallString / 常见 Inno/NSIS 静默参数 / 官方卸载回退。
+- 彻底卸载：先事务备份，再高置信度清理；目录进入 transactions/quarantine。
 
-A record may be:
+## 目录纪律
 
-- runtime
-- alias
-- alternate
-- companion
-- installation
-- suite
-- toolchain
-- sdk
-- runtime-component
-- application
-- cli
-- service
+运行扫描不创建 DevEnv 自有业务目录。
+只有执行实际写操作时才按需创建：
 
-`active=true` means the actual primary PATH entry currently selected by Windows for that family.
+```text
+%LOCALAPPDATA%\Jiuliu\DevEnv\transactions\<transaction-id>\
+```
 
-## Storage rules
-
-No application should create random folders.
-
-Planned root:
-
-`%LOCALAPPDATA%\Jiuliu\DevEnv`
-
-Managed environments may be moved to another drive in v0.2.
-
-Staging is transactional and disposable. Cache must always be safe to delete. Downloads are deleted by default after successful installation. External files are never deleted by default.
-
-v0.1.9 stays read-only and does not create these planned directories.
-
-## Build rule
-
-Only one batch file is shipped: `jiuliu-build.bat`.
-NSIS is offline-cache only; missing cache means installer bundling is skipped instead of downloading repeatedly.
+未来下载、缓存、staging、Environments 仍按“用到才创建”原则。

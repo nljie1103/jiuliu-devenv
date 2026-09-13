@@ -1,5 +1,5 @@
 use chrono::Utc;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -23,7 +23,7 @@ fn hidden_command(program: &str) -> Command {
     command
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ToolInstallation {
     tool: String,
@@ -35,6 +35,68 @@ struct ToolInstallation {
     source: String,
     active: bool,
     note: Option<String>,
+}
+
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagementCapabilities {
+    ownership: String,
+    install_root: String,
+    uninstall_strategy: String,
+    uninstall_command: Option<String>,
+    quiet_uninstall_command: Option<String>,
+    uninstall_key: Option<String>,
+    package_full_name: Option<String>,
+    can_add_user_path: bool,
+    can_remove_user_path: bool,
+    can_add_system_path: bool,
+    can_remove_system_path: bool,
+    can_migrate: bool,
+    can_reinstall: bool,
+    can_uninstall: bool,
+    can_clean_uninstall: bool,
+    migrate_mode: String,
+    note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagementRequest {
+    action: String,
+    installation: ToolInstallation,
+    target_path: Option<String>,
+    interactive_fallback: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagementStep {
+    title: String,
+    detail: String,
+    risk: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ManagementPlan {
+    supported: bool,
+    requires_admin: bool,
+    requires_confirmation: bool,
+    title: String,
+    summary: String,
+    steps: Vec<ManagementStep>,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OperationResult {
+    success: bool,
+    message: String,
+    details: Vec<String>,
+    transaction_path: Option<String>,
+    needs_rescan: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -886,7 +948,7 @@ fn storage_paths() -> Vec<StoragePathInfo> {
         id: "framework-webview".to_string(),
         label: "Tauri / WebView2 数据".to_string(),
         path: framework_root.to_string_lossy().to_string(),
-        purpose: "窗口渲染所需的 WebView2 profile / cache。v0.1.x 唯一可能由程序框架自动创建的数据目录。".to_string(),
+        purpose: "窗口渲染所需的 WebView2 profile / cache。由 Tauri / WebView2 框架自动管理。".to_string(),
         owner: "Tauri / WebView2".to_string(),
         lifecycle: "框架自动管理；后续会在软件内提供明确的缓存清理入口".to_string(),
         exists: framework_root.exists(),
@@ -905,6 +967,736 @@ fn storage_paths() -> Vec<StoragePathInfo> {
     });
 
     result
+}
+
+
+fn ps_quote(value: &str) -> String {
+    value.replace('\\', "\\").replace('\'', "''")
+}
+
+fn clean_path_text(value: &str) -> String {
+    value.trim().trim_matches('"').split(',').next().unwrap_or("").trim().to_string()
+}
+
+fn install_root_for(installation: &ToolInstallation) -> String {
+    let raw = clean_path_text(&installation.executable);
+    if raw.is_empty() {
+        return String::new();
+    }
+    let path = Path::new(&raw);
+    if path.is_dir() {
+        return raw;
+    }
+    path.parent()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or(raw)
+}
+
+fn app_root() -> PathBuf {
+    let local = env::var("LOCALAPPDATA").unwrap_or_else(|_| "%LOCALAPPDATA%".to_string());
+    PathBuf::from(local).join("Jiuliu").join("DevEnv")
+}
+
+fn is_managed_path(path: &str) -> bool {
+    if path.is_empty() { return false; }
+    let managed = app_root().join("Environments");
+    Path::new(path).starts_with(managed)
+}
+
+fn is_system_owned(installation: &ToolInstallation, root: &str) -> bool {
+    let lower = root.to_ascii_lowercase();
+    installation.source == "Windows"
+        || lower.starts_with("c:\\windows")
+        || matches!(installation.family.as_str(), "Windows PowerShell" | "SSH" | "WSL") && lower.contains("\\windows\\")
+}
+
+#[derive(Debug, Clone)]
+struct UninstallInfo {
+    score: i64,
+    display_name: String,
+    install_location: String,
+    uninstall_string: String,
+    quiet_uninstall_string: String,
+    registry_path: String,
+}
+
+fn uninstall_info(installation: &ToolInstallation) -> Option<UninstallInfo> {
+    let exe = ps_quote(&clean_path_text(&installation.executable));
+    let root = ps_quote(&install_root_for(installation));
+    let family = ps_quote(&installation.family);
+    let script = format!(r#"
+$ErrorActionPreference='SilentlyContinue'
+$exe='{exe}'
+$root='{root}'
+$family='{family}'
+$paths=@(
+ 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+ 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
+ 'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
+)
+$all=Get-ItemProperty $paths | Where-Object {{$_.DisplayName}}
+$scored=foreach($i in $all) {{
+  $score=0
+  $loc=[string]$i.InstallLocation
+  $icon=([string]$i.DisplayIcon).Trim('"').Split(',')[0]
+  $name=[string]$i.DisplayName
+  if($root -and $loc -and $root.StartsWith($loc,[System.StringComparison]::OrdinalIgnoreCase)) {{$score+=100}}
+  if($exe -and $icon -and $exe.StartsWith($icon,[System.StringComparison]::OrdinalIgnoreCase)) {{$score+=90}}
+  if($family -and $name -and $name.IndexOf($family,[System.StringComparison]::OrdinalIgnoreCase) -ge 0) {{$score+=20}}
+  if($score -gt 0) {{
+    [pscustomobject]@{{Score=$score;DisplayName=$name;InstallLocation=$loc;UninstallString=[string]$i.UninstallString;QuietUninstallString=[string]$i.QuietUninstallString;RegistryPath=$i.PSPath}}
+  }}
+}}
+$best=$scored | Sort-Object Score -Descending | Select-Object -First 1
+if($best) {{$best | ConvertTo-Json -Compress}}
+"#);
+    let value = powershell_json(&script)?;
+    if value.is_null() { return None; }
+    if !value.is_object() { return None; }
+    Some(UninstallInfo {
+        score: value.get("Score").and_then(Value::as_i64).unwrap_or(0),
+        display_name: string_field(&value, "DisplayName"),
+        install_location: string_field(&value, "InstallLocation"),
+        uninstall_string: string_field(&value, "UninstallString"),
+        quiet_uninstall_string: string_field(&value, "QuietUninstallString"),
+        registry_path: string_field(&value, "RegistryPath"),
+    })
+}
+
+fn detect_uninstall_strategy(installation: &ToolInstallation, info: Option<&UninstallInfo>, managed: bool, system_owned: bool) -> String {
+    if managed { return "managed".to_string(); }
+    if installation.source == "Microsoft Store / AppX" { return "appx".to_string(); }
+    if let Some(info) = info {
+        let joined = format!("{} {}", info.uninstall_string, info.quiet_uninstall_string).to_ascii_lowercase();
+        if joined.contains("msiexec") { return "msi".to_string(); }
+        if !info.quiet_uninstall_string.is_empty() { return "quiet-uninstall".to_string(); }
+        if !info.uninstall_string.is_empty() { return "uninstall-string".to_string(); }
+    }
+    if !system_owned && matches!(installation.family.as_str(), "PHP" | "Deno" | "Bun" | "Ninja") {
+        return "portable".to_string();
+    }
+    "none".to_string()
+}
+
+fn build_management_capabilities(installation: &ToolInstallation) -> ManagementCapabilities {
+    let root = install_root_for(installation);
+    let managed = is_managed_path(&root);
+    let system_owned = is_system_owned(installation, &root);
+    let info = uninstall_info(installation);
+    let strategy = detect_uninstall_strategy(installation, info.as_ref(), managed, system_owned);
+    let is_alias = installation.entry_type == "alias";
+    let path_candidate = !is_alias && !root.is_empty() && Path::new(&root).exists();
+    let portable_migrate = managed || (strategy == "portable" && matches!(installation.family.as_str(), "PHP" | "Deno" | "Bun" | "Ninja"));
+    let confident_uninstaller = info.as_ref().map(|v| v.score >= 80 || matches!(installation.entry_type.as_str(), "installation" | "application" | "suite")).unwrap_or(false);
+    let can_uninstall = !is_alias && !system_owned && strategy != "none" && (strategy == "portable" || strategy == "managed" || strategy == "appx" || confident_uninstaller);
+    let ownership = if managed { "managed" } else if system_owned { "system" } else if root.is_empty() { "unknown" } else { "external" };
+
+    ManagementCapabilities {
+        ownership: ownership.to_string(),
+        install_root: root,
+        uninstall_strategy: strategy.clone(),
+        uninstall_command: info.as_ref().map(|v| v.uninstall_string.clone()).filter(|v| !v.is_empty()),
+        quiet_uninstall_command: info.as_ref().map(|v| v.quiet_uninstall_string.clone()).filter(|v| !v.is_empty()),
+        uninstall_key: info.as_ref().map(|v| v.registry_path.clone()).filter(|v| !v.is_empty()),
+        package_full_name: if installation.source == "Microsoft Store / AppX" { installation.note.clone() } else { None },
+        can_add_user_path: path_candidate,
+        can_remove_user_path: path_candidate,
+        can_add_system_path: path_candidate,
+        can_remove_system_path: path_candidate,
+        can_migrate: portable_migrate,
+        can_reinstall: managed,
+        can_uninstall,
+        can_clean_uninstall: can_uninstall || portable_migrate,
+        migrate_mode: if portable_migrate { "move".to_string() } else if info.is_some() && !system_owned { "reinstall".to_string() } else { "none".to_string() },
+        note: if system_owned {
+            Some("Windows 系统组件默认不允许由 DevEnv 卸载或迁移。".to_string())
+        } else if !portable_migrate && info.is_some() {
+            Some("该环境由安装器管理。迁移需要对应 Provider 执行“同版本卸载 + 新目录重装”，避免直接搬目录破坏注册信息。".to_string())
+        } else if strategy == "portable" {
+            Some("已识别为可迁移的便携式环境；迁移会同步更新 PATH，并把旧目录放入事务隔离区。".to_string())
+        } else {
+            None
+        },
+    }
+}
+
+fn step(title: &str, detail: String, risk: &str) -> ManagementStep {
+    ManagementStep { title: title.to_string(), detail, risk: risk.to_string() }
+}
+
+fn management_plan_for(request: &ManagementRequest) -> ManagementPlan {
+    let caps = build_management_capabilities(&request.installation);
+    let mut steps = Vec::new();
+    let mut warnings = Vec::new();
+    let root = if caps.install_root.is_empty() { "未识别".to_string() } else { caps.install_root.clone() };
+    let (supported, requires_admin, title, summary) = match request.action.as_str() {
+        "add-user-path" => {
+            steps.push(step("备份用户 PATH", "创建事务记录，保存修改前的用户 PATH。".to_string(), "safe"));
+            steps.push(step("添加目录", format!("把 {root} 添加到当前用户 PATH；不会添加重复项。"), "safe"));
+            (caps.can_add_user_path, false, "添加到用户环境", "仅修改当前用户 PATH；新终端会自动使用新值。")
+        }
+        "remove-user-path" => {
+            steps.push(step("备份用户 PATH", "创建事务记录，保存修改前的用户 PATH。".to_string(), "safe"));
+            steps.push(step("移除目录", format!("从当前用户 PATH 移除与 {root} 完全匹配或位于其下的条目。"), "warning"));
+            (caps.can_remove_user_path, false, "从用户环境移除", "不会删除环境本体，只移除用户级 PATH 入口。")
+        }
+        "add-system-path" => {
+            steps.push(step("请求管理员权限", "Windows 将显示一次 UAC。".to_string(), "warning"));
+            steps.push(step("修改系统 PATH", format!("把 {root} 添加到系统 PATH。"), "warning"));
+            (caps.can_add_system_path, true, "添加到系统环境", "修改 Machine PATH，需要管理员权限。")
+        }
+        "remove-system-path" => {
+            steps.push(step("请求管理员权限", "Windows 将显示一次 UAC。".to_string(), "warning"));
+            steps.push(step("修改系统 PATH", format!("移除与 {root} 完全匹配或位于其下的系统 PATH 条目。"), "warning"));
+            (caps.can_remove_system_path, true, "从系统环境移除", "不会删除环境本体，只移除系统级 PATH 入口。")
+        }
+        "migrate" => {
+            let target = request.target_path.clone().unwrap_or_default();
+            steps.push(step("预检", format!("检查源目录 {root}、目标目录 {target} 和文件占用。"), "safe"));
+            steps.push(step("复制并校验", "复制完整目录到目标位置，完成后比较文件数量和关键可执行文件。".to_string(), "warning"));
+            steps.push(step("更新环境引用", "把用户 PATH 中指向旧目录的条目替换为新目录。系统 PATH 如有匹配会单独请求 UAC。".to_string(), "warning"));
+            steps.push(step("隔离旧目录", "旧目录不会立即永久删除，而是进入 DevEnv transactions 隔离区，便于人工恢复。".to_string(), "warning"));
+            if caps.migrate_mode == "reinstall" { warnings.push("该环境由安装器管理，不能安全地直接移动目录；需要 Provider 支持“同版本重装到新目录”。当前版本不会执行。".to_string()); }
+            (caps.can_migrate && !target.trim().is_empty(), caps.can_migrate, "迁移安装位置", "仅对确认可重定位的环境开放真实目录迁移。")
+        }
+        "reinstall" => {
+            steps.push(step("保存状态", "记录版本、路径、PATH 与关联信息。".to_string(), "safe"));
+            steps.push(step("重新获取同版本", "从对应官方 Provider 获取并校验同版本安装包。".to_string(), "warning"));
+            steps.push(step("恢复关联", "安装完成后恢复 PATH、shim 和项目关联。".to_string(), "warning"));
+            warnings.push("v0.2.0 只为 DevEnv 托管环境预留重装事务接口；外部环境需要对应官方 Provider 后才会开放。".to_string());
+            (caps.can_reinstall, false, "重新安装", "保持版本和主要配置不变，重新部署环境本体。")
+        }
+        "uninstall" => {
+            steps.push(step("识别卸载方式", format!("策略：{}。优先静默卸载；无法静默时才调用官方卸载界面。", caps.uninstall_strategy), "safe"));
+            steps.push(step("执行卸载", "等待卸载程序结束，再刷新扫描结果。".to_string(), "warning"));
+            (caps.can_uninstall, caps.uninstall_strategy != "portable" && caps.uninstall_strategy != "appx", "一键卸载", "优先静默卸载，不主动扫描并删除残留文件。")
+        }
+        "clean-uninstall" => {
+            steps.push(step("创建事务备份", "备份用户 PATH、相关环境变量和本次操作元数据。".to_string(), "safe"));
+            steps.push(step("执行卸载", format!("策略：{}；优先静默，必要时回退官方卸载程序。", caps.uninstall_strategy), "warning"));
+            steps.push(step("清理高置信度残留", format!("移除指向 {root} 的 PATH / 环境变量，并处理明确属于该安装的残留目录。"), "danger"));
+            steps.push(step("保留隔离区", "残留目录优先移动到 transactions/quarantine，而不是立即永久删除。".to_string(), "warning"));
+            warnings.push("共享运行库、名称模糊的注册表项和无法确认归属的目录不会自动删除。".to_string());
+            (caps.can_clean_uninstall, caps.uninstall_strategy != "portable" && caps.uninstall_strategy != "appx", "彻底卸载", "卸载后清理高置信度残留；默认不碰共享组件。")
+        }
+        _ => (false, false, "未知操作", "该操作未实现。"),
+    };
+
+    ManagementPlan {
+        supported,
+        requires_admin,
+        requires_confirmation: !matches!(request.action.as_str(), "add-user-path" | "remove-user-path"),
+        title: title.to_string(),
+        summary: summary.to_string(),
+        steps,
+        warnings,
+    }
+}
+
+fn transaction_dir(action: &str, family: &str) -> Result<PathBuf, String> {
+    let safe_family = family.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>();
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S%.3fZ").to_string();
+    let dir = app_root().join("transactions").join(format!("{stamp}-{action}-{safe_family}"));
+    fs::create_dir_all(&dir).map_err(|e| format!("无法创建事务目录：{e}"))?;
+    Ok(dir)
+}
+
+fn current_path(scope: &str) -> Result<String, String> {
+    let target = if scope == "Machine" { "Machine" } else { "User" };
+    let script = format!("[Environment]::GetEnvironmentVariable('Path','{target}')");
+    let output = command_output("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script])
+        .ok_or_else(|| "无法读取 PATH".to_string())?;
+    if !output.status.success() { return Err(output_text(&output)); }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn split_path_string(value: &str) -> Vec<String> {
+    value.split(';').map(str::trim).filter(|v| !v.is_empty()).map(str::to_string).collect()
+}
+
+fn path_is_under(value: &str, root: &str) -> bool {
+    let normalize = |s: &str| s.trim().trim_matches('"').trim_end_matches(&['\\','/'][..]).replace('/', "\\").to_ascii_lowercase();
+    let value = normalize(value);
+    let root = normalize(root);
+    !root.is_empty() && (value == root || value.starts_with(&(root + "\\")))
+}
+
+fn write_transaction_snapshot(dir: &Path, request: &ManagementRequest, user_path: &str, machine_path: Option<&str>) -> Result<(), String> {
+    let payload = serde_json::json!({
+        "createdAt": Utc::now().to_rfc3339(),
+        "action": request.action,
+        "family": request.installation.family,
+        "version": request.installation.version,
+        "executable": request.installation.executable,
+        "userPathBefore": user_path,
+        "machinePathBefore": machine_path,
+    });
+    fs::write(dir.join("transaction.json"), serde_json::to_vec_pretty(&payload).map_err(|e| e.to_string())?)
+        .map_err(|e| format!("无法写入事务记录：{e}"))
+}
+
+fn set_path(scope: &str, new_value: &str, transaction: &Path) -> Result<(), String> {
+    let escaped = ps_quote(new_value);
+    if scope == "Machine" {
+        let script_path = transaction.join("set-machine-path.ps1");
+        let script = format!("[Environment]::SetEnvironmentVariable('Path','{escaped}','Machine')\n");
+        fs::write(&script_path, script).map_err(|e| format!("无法创建提权脚本：{e}"))?;
+        let script_arg = script_path.to_string_lossy().replace('"', "\"\"");
+        let launcher = format!("$p=Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{script_arg}\"'; exit $p.ExitCode");
+        let output = command_output("powershell.exe", &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &launcher])
+            .ok_or_else(|| "无法请求管理员权限".to_string())?;
+        if !output.status.success() { return Err("系统 PATH 修改被取消或执行失败。".to_string()); }
+        let _ = fs::remove_file(script_path);
+        Ok(())
+    } else {
+        let script = format!("[Environment]::SetEnvironmentVariable('Path','{escaped}','User')");
+        let output = command_output("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script])
+            .ok_or_else(|| "无法修改用户 PATH".to_string())?;
+        if output.status.success() { Ok(()) } else { Err(output_text(&output)) }
+    }
+}
+
+fn update_path(scope: &str, root: &str, add: bool, transaction: &Path) -> Result<String, String> {
+    let current = current_path(scope)?;
+    let mut items = split_path_string(&current);
+    if add {
+        if !items.iter().any(|item| path_is_under(item, root) && path_is_under(root, item)) {
+            items.push(root.to_string());
+        }
+    } else {
+        items.retain(|item| !path_is_under(item, root));
+    }
+    let new_value = items.join(";");
+    set_path(scope, &new_value, transaction)?;
+    Ok(new_value)
+}
+
+fn split_windows_command_line(value: &str) -> (String, String) {
+    let trimmed = value.trim();
+    if trimmed.starts_with('"') {
+        if let Some(end) = trimmed[1..].find('"') {
+            let end = end + 1;
+            return (trimmed[1..end].to_string(), trimmed[end + 1..].trim().to_string());
+        }
+    }
+    let mut parts = trimmed.splitn(2, ' ');
+    (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string())
+}
+
+fn msi_product_code(value: &str) -> Option<String> {
+    let start = value.find('{')?;
+    let end = value[start..].find('}')? + start;
+    Some(value[start..=end].to_string())
+}
+
+fn execute_uninstaller(installation: &ToolInstallation, caps: &ManagementCapabilities, interactive_fallback: bool) -> Result<Vec<String>, String> {
+    let mut details = Vec::new();
+    if caps.uninstall_strategy == "appx" {
+        let package = caps.package_full_name.clone().ok_or_else(|| "未取得 AppX PackageFullName".to_string())?;
+        let script = format!("Remove-AppxPackage -Package '{}'", ps_quote(&package));
+        let output = command_output("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", &script]).ok_or_else(|| "无法启动 AppX 卸载".to_string())?;
+        if !output.status.success() { return Err(output_text(&output)); }
+        details.push("已通过 Windows AppX API 卸载。".to_string());
+        return Ok(details);
+    }
+
+    if caps.uninstall_strategy == "portable" || caps.uninstall_strategy == "managed" {
+        details.push("便携式 / 托管环境不调用外部卸载器。".to_string());
+        return Ok(details);
+    }
+
+    let quiet = caps.quiet_uninstall_command.clone().unwrap_or_default();
+    let normal = caps.uninstall_command.clone().unwrap_or_default();
+    let combined = if !quiet.is_empty() { quiet.clone() } else { normal.clone() };
+    if caps.uninstall_strategy == "msi" {
+        let code = msi_product_code(&combined).ok_or_else(|| "未能从 MSI 卸载命令解析 ProductCode。".to_string())?;
+        let status = hidden_command("msiexec.exe").args(["/x", &code, "/qn", "/norestart"]).status().map_err(|e| e.to_string())?;
+        if status.success() { details.push(format!("MSI 静默卸载完成：{code}")); return Ok(details); }
+        if !interactive_fallback { return Err(format!("MSI 静默卸载失败，退出码：{:?}", status.code())); }
+        let _ = Command::new("msiexec.exe").args(["/x", &code]).spawn().map_err(|e| e.to_string())?.wait();
+        details.push("静默卸载失败，已回退到 Windows Installer 官方界面。".to_string());
+        return Ok(details);
+    }
+
+    if !quiet.is_empty() {
+        let status = hidden_command("cmd.exe").args(["/d", "/s", "/c", &quiet]).status().map_err(|e| format!("无法执行静默卸载器：{e}"))?;
+        if status.success() { details.push("已执行官方 QuietUninstallString。".to_string()); return Ok(details); }
+    }
+
+    if !normal.is_empty() {
+        let (exe, _) = split_windows_command_line(&normal);
+        let lower = exe.to_ascii_lowercase();
+        let silent_line = if lower.contains("unins") {
+            format!("{normal} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART")
+        } else if lower.ends_with("uninstall.exe") || lower.ends_with("uninstaller.exe") {
+            format!("{normal} /S")
+        } else {
+            String::new()
+        };
+        if !silent_line.is_empty() {
+            let status = hidden_command("cmd.exe").args(["/d", "/s", "/c", &silent_line]).status().map_err(|e| format!("无法执行静默卸载器：{e}"))?;
+            if status.success() { details.push("已使用已识别的官方静默参数完成卸载。".to_string()); return Ok(details); }
+        }
+        if interactive_fallback {
+            let status = hidden_command("cmd.exe").args(["/d", "/s", "/c", &normal]).status().map_err(|e| format!("无法启动官方卸载器：{e}"))?;
+            if !status.success() { return Err(format!("官方卸载器退出码：{:?}", status.code())); }
+            details.push("该卸载器不支持可靠静默参数，已通过官方卸载界面完成处理。".to_string());
+            return Ok(details);
+        }
+    }
+
+    Err(format!("{} 没有可用的卸载方式。", installation.family))
+}
+
+fn copy_dir_recursive(source: &Path, target: &Path) -> Result<u64, String> {
+    fs::create_dir_all(target).map_err(|e| e.to_string())?;
+    let mut count = 0u64;
+    for entry in fs::read_dir(source).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let from = entry.path();
+        let to = target.join(entry.file_name());
+        if from.is_dir() {
+            count += copy_dir_recursive(&from, &to)?;
+        } else {
+            fs::copy(&from, &to).map_err(|e| format!("复制 {} 失败：{e}", from.display()))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn quarantine_path(source: &Path, transaction: &Path) -> Result<PathBuf, String> {
+    if !source.exists() { return Ok(transaction.join("quarantine-empty")); }
+    let name = source.file_name().and_then(|v| v.to_str()).unwrap_or("environment");
+    let dest = transaction.join("quarantine").join(name);
+    if let Some(parent) = dest.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+    if fs::rename(source, &dest).is_ok() { return Ok(dest); }
+    copy_dir_recursive(source, &dest)?;
+    fs::remove_dir_all(source).map_err(|e| format!("复制到隔离区后无法移除旧目录：{e}"))?;
+    Ok(dest)
+}
+
+
+fn run_elevated_script(script: &str, transaction: &Path, name: &str) -> Result<(), String> {
+    let script_path = transaction.join(name);
+    fs::write(&script_path, script).map_err(|e| format!("无法创建提权脚本：{e}"))?;
+    let script_arg = script_path.to_string_lossy().replace('"', "\"\"");
+    let launcher = format!("$p=Start-Process powershell.exe -Verb RunAs -Wait -PassThru -ArgumentList '-NoProfile -ExecutionPolicy Bypass -File \"{script_arg}\"'; exit $p.ExitCode");
+    let output = command_output("powershell.exe", &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &launcher])
+        .ok_or_else(|| "无法请求管理员权限".to_string())?;
+    let _ = fs::remove_file(script_path);
+    if output.status.success() { Ok(()) } else { Err("管理员操作被取消或执行失败。".to_string()) }
+}
+
+
+fn machine_environment_has_reference(root: &str) -> bool {
+    let escaped = ps_quote(root);
+    let script = format!(r#"
+$root='{escaped}'
+$key='HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+$item=Get-ItemProperty $key
+$found=$false
+foreach($p in $item.PSObject.Properties) {{
+  if($p.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider','Path')) {{continue}}
+  $v=[string]$p.Value
+  if($v -and ($v.Equals($root,[System.StringComparison]::OrdinalIgnoreCase) -or $v.StartsWith($root+'\\',[System.StringComparison]::OrdinalIgnoreCase))) {{$found=$true;break}}
+}}
+if($found) {{'1'}} else {{'0'}}
+"#);
+    command_output("powershell.exe", &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
+        .unwrap_or(false)
+}
+
+fn cleanup_environment_variables(root: &str, transaction: &Path) -> Result<Vec<String>, String> {
+    let escaped = ps_quote(root);
+    let mut details = Vec::new();
+    let user_script = format!(r#"
+$root='{escaped}'
+$key='HKCU:\Environment'
+$item=Get-ItemProperty $key
+foreach($p in $item.PSObject.Properties) {{
+  if($p.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider','Path')) {{continue}}
+  $v=[string]$p.Value
+  if($v -and ($v.Equals($root,[System.StringComparison]::OrdinalIgnoreCase) -or $v.StartsWith($root+'\\',[System.StringComparison]::OrdinalIgnoreCase))) {{
+    Remove-ItemProperty -Path $key -Name $p.Name -ErrorAction SilentlyContinue
+  }}
+}}
+"#);
+    if let Some(output) = command_output("powershell.exe", &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &user_script]) {
+        if output.status.success() { details.push("已清理用户级高置信度环境变量引用。".to_string()); }
+    }
+
+    let machine_script = format!(r#"
+$root='{escaped}'
+$key='HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+$item=Get-ItemProperty $key
+foreach($p in $item.PSObject.Properties) {{
+  if($p.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider','Path')) {{continue}}
+  $v=[string]$p.Value
+  if($v -and ($v.Equals($root,[System.StringComparison]::OrdinalIgnoreCase) -or $v.StartsWith($root+'\\',[System.StringComparison]::OrdinalIgnoreCase))) {{
+    Remove-ItemProperty -Path $key -Name $p.Name -ErrorAction SilentlyContinue
+  }}
+}}
+"#);
+    if current_path("Machine").map(|v| split_path_string(&v).iter().any(|item| path_is_under(item, root))).unwrap_or(false) {
+        let _ = update_path("Machine", root, false, transaction)?;
+        details.push("已从系统 PATH 移除安装目录引用。".to_string());
+    }
+    if machine_environment_has_reference(root) {
+        run_elevated_script(&machine_script, transaction, "cleanup-machine-env.ps1")?;
+        details.push("已清理系统级高置信度环境变量引用。".to_string());
+    }
+    Ok(details)
+}
+
+fn remove_registry_key_if_present(key: &str, transaction: &Path) -> Result<bool, String> {
+    if key.is_empty() { return Ok(false); }
+    let escaped = ps_quote(key);
+    let script = format!("if(Test-Path -LiteralPath '{escaped}') {{ Remove-Item -LiteralPath '{escaped}' -Recurse -Force }}");
+    if key.to_ascii_lowercase().contains("hkey_local_machine") {
+        run_elevated_script(&script, transaction, "cleanup-registry.ps1")?;
+        Ok(true)
+    } else {
+        let output = command_output("powershell.exe", &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .ok_or_else(|| "无法清理注册表项".to_string())?;
+        Ok(output.status.success())
+    }
+}
+
+fn quarantine_with_elevation(source: &Path, transaction: &Path) -> Result<PathBuf, String> {
+    match quarantine_path(source, transaction) {
+        Ok(path) => Ok(path),
+        Err(first_error) => {
+            let name = source.file_name().and_then(|v| v.to_str()).unwrap_or("environment");
+            let dest = transaction.join("quarantine").join(name);
+            if let Some(parent) = dest.parent() { fs::create_dir_all(parent).map_err(|e| e.to_string())?; }
+            let src = ps_quote(&source.to_string_lossy());
+            let dst = ps_quote(&dest.to_string_lossy());
+            let script = format!("Move-Item -LiteralPath '{src}' -Destination '{dst}' -Force");
+            run_elevated_script(&script, transaction, "quarantine-elevated.ps1")
+                .map_err(|e| format!("普通权限隔离失败：{first_error}；管理员隔离也失败：{e}"))?;
+            Ok(dest)
+        }
+    }
+}
+
+fn cleanup_user_environment_references(root: &str, transaction: &Path) -> Result<Vec<String>, String> {
+    let mut details = Vec::new();
+    let before = current_path("User")?;
+    let mut items = split_path_string(&before);
+    let old_len = items.len();
+    items.retain(|item| !path_is_under(item, root));
+    if items.len() != old_len {
+        set_path("User", &items.join(";"), transaction)?;
+        details.push(format!("已从用户 PATH 移除 {} 个指向安装目录的条目。", old_len - items.len()));
+    }
+    Ok(details)
+}
+
+
+fn replace_environment_variables(old_root: &str, new_root: &str, transaction: &Path) -> Result<Vec<String>, String> {
+    let old = ps_quote(old_root);
+    let new = ps_quote(new_root);
+    let mut details = Vec::new();
+    let user_script = format!(r#"
+$old='{old}'
+$new='{new}'
+$key='HKCU:\Environment'
+$item=Get-ItemProperty $key
+foreach($p in $item.PSObject.Properties) {{
+  if($p.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider','Path')) {{continue}}
+  $v=[string]$p.Value
+  if($v -and ($v.Equals($old,[System.StringComparison]::OrdinalIgnoreCase) -or $v.StartsWith($old+'\\',[System.StringComparison]::OrdinalIgnoreCase))) {{
+    $nv=$new+$v.Substring($old.Length)
+    Set-ItemProperty -Path $key -Name $p.Name -Value $nv
+  }}
+}}
+"#);
+    if let Some(output) = command_output("powershell.exe", &["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &user_script]) {
+        if output.status.success() { details.push("已更新用户级环境变量中的安装路径引用。".to_string()); }
+    }
+
+    let machine_script = format!(r#"
+$old='{old}'
+$new='{new}'
+$key='HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Environment'
+$item=Get-ItemProperty $key
+foreach($p in $item.PSObject.Properties) {{
+  if($p.Name -in @('PSPath','PSParentPath','PSChildName','PSDrive','PSProvider','Path')) {{continue}}
+  $v=[string]$p.Value
+  if($v -and ($v.Equals($old,[System.StringComparison]::OrdinalIgnoreCase) -or $v.StartsWith($old+'\\',[System.StringComparison]::OrdinalIgnoreCase))) {{
+    $nv=$new+$v.Substring($old.Length)
+    Set-ItemProperty -Path $key -Name $p.Name -Value $nv
+  }}
+}}
+"#);
+    if machine_environment_has_reference(old_root) {
+        run_elevated_script(&machine_script, transaction, "migrate-machine-env.ps1")?;
+        details.push("已更新系统级环境变量中的安装路径引用。".to_string());
+    }
+    Ok(details)
+}
+
+fn migrate_portable(request: &ManagementRequest, caps: &ManagementCapabilities, transaction: &Path) -> Result<Vec<String>, String> {
+    let source = PathBuf::from(&caps.install_root);
+    let target = PathBuf::from(request.target_path.clone().unwrap_or_default());
+    if !source.exists() { return Err("源目录不存在。".to_string()); }
+    if target.as_os_str().is_empty() { return Err("目标目录为空。".to_string()); }
+    if target.exists() && fs::read_dir(&target).map(|mut v| v.next().is_some()).unwrap_or(false) {
+        return Err("目标目录已经存在且非空。请选择空目录。".to_string());
+    }
+    let count = copy_dir_recursive(&source, &target)?;
+    let exe_name = Path::new(&request.installation.executable).file_name().map(|v| v.to_owned());
+    if let Some(exe_name) = exe_name {
+        if !target.join(exe_name).exists() { return Err("目标目录缺少原关键可执行文件，迁移校验失败。".to_string()); }
+    }
+    let before = current_path("User")?;
+    let replaced = split_path_string(&before).into_iter().map(|item| {
+        if path_is_under(&item, &caps.install_root) {
+            let old = PathBuf::from(&caps.install_root);
+            let current = PathBuf::from(&item);
+            let relative = current.strip_prefix(&old).unwrap_or(Path::new(""));
+            target.join(relative).to_string_lossy().to_string()
+        } else { item }
+    }).collect::<Vec<_>>().join(";");
+    let mut details = vec![format!("已复制 {count} 个文件到 {}。", target.display())];
+    if replaced != before {
+        set_path("User", &replaced, transaction)?;
+        details.push("已更新用户 PATH 中的旧目录引用。".to_string());
+    }
+    if current_path("Machine").map(|v| split_path_string(&v).iter().any(|item| path_is_under(item, &caps.install_root))).unwrap_or(false) {
+        let machine_before = current_path("Machine")?;
+        let machine_replaced = split_path_string(&machine_before).into_iter().map(|item| {
+            if path_is_under(&item, &caps.install_root) {
+                let old = PathBuf::from(&caps.install_root);
+                let current = PathBuf::from(&item);
+                let relative = current.strip_prefix(&old).unwrap_or(Path::new(""));
+                target.join(relative).to_string_lossy().to_string()
+            } else { item }
+        }).collect::<Vec<_>>().join(";");
+        set_path("Machine", &machine_replaced, transaction)?;
+        details.push("已更新系统 PATH 中的旧目录引用。".to_string());
+    }
+    details.extend(replace_environment_variables(&caps.install_root, &target.to_string_lossy(), transaction)?);
+    let quarantined = quarantine_with_elevation(&source, transaction)?;
+    details.push(format!("旧目录已进入隔离区：{}", quarantined.display()));
+    Ok(details)
+}
+
+#[tauri::command]
+fn get_management_capabilities(installation: ToolInstallation) -> ManagementCapabilities {
+    build_management_capabilities(&installation)
+}
+
+#[tauri::command]
+fn get_management_plan(request: ManagementRequest) -> ManagementPlan {
+    management_plan_for(&request)
+}
+
+#[tauri::command]
+fn execute_management_action(request: ManagementRequest) -> Result<OperationResult, String> {
+    let caps = build_management_capabilities(&request.installation);
+    let plan = management_plan_for(&request);
+    if !plan.supported { return Err("当前安装类型尚不支持执行该操作。".to_string()); }
+
+    let transaction = transaction_dir(&request.action, &request.installation.family)?;
+    let user_path = current_path("User").unwrap_or_default();
+    let machine_path = current_path("Machine").ok();
+    write_transaction_snapshot(&transaction, &request, &user_path, machine_path.as_deref())?;
+    let mut details = Vec::new();
+
+    match request.action.as_str() {
+        "add-user-path" => {
+            update_path("User", &caps.install_root, true, &transaction)?;
+            details.push(format!("已添加到用户 PATH：{}", caps.install_root));
+        }
+        "remove-user-path" => {
+            update_path("User", &caps.install_root, false, &transaction)?;
+            details.push(format!("已从用户 PATH 移除：{}", caps.install_root));
+        }
+        "add-system-path" => {
+            update_path("Machine", &caps.install_root, true, &transaction)?;
+            details.push(format!("已添加到系统 PATH：{}", caps.install_root));
+        }
+        "remove-system-path" => {
+            update_path("Machine", &caps.install_root, false, &transaction)?;
+            details.push(format!("已从系统 PATH 移除：{}", caps.install_root));
+        }
+        "migrate" => {
+            details.extend(migrate_portable(&request, &caps, &transaction)?);
+        }
+        "uninstall" => {
+            details.extend(execute_uninstaller(&request.installation, &caps, request.interactive_fallback.unwrap_or(true))?);
+            if matches!(caps.uninstall_strategy.as_str(), "portable" | "managed") {
+                details.extend(cleanup_user_environment_references(&caps.install_root, &transaction)?);
+                let root = PathBuf::from(&caps.install_root);
+                if root.exists() {
+                    let quarantined = quarantine_with_elevation(&root, &transaction)?;
+                    details.push(format!("环境目录已移动到隔离区：{}", quarantined.display()));
+                }
+            }
+        }
+        "clean-uninstall" => {
+            details.extend(execute_uninstaller(&request.installation, &caps, request.interactive_fallback.unwrap_or(true))?);
+            details.extend(cleanup_user_environment_references(&caps.install_root, &transaction)?);
+            details.extend(cleanup_environment_variables(&caps.install_root, &transaction)?);
+            let root = PathBuf::from(&caps.install_root);
+            if root.exists() && !is_system_owned(&request.installation, &caps.install_root) {
+                let quarantined = quarantine_with_elevation(&root, &transaction)?;
+                details.push(format!("残留安装目录已移动到隔离区：{}", quarantined.display()));
+            }
+            if let Some(key) = caps.uninstall_key.as_ref() {
+                if remove_registry_key_if_present(key, &transaction).unwrap_or(false) {
+                    details.push("已清理确认属于该安装的卸载注册表项。".to_string());
+                }
+            }
+        }
+        "reinstall" => return Err("当前版本只为 DevEnv 托管环境预留重装事务接口；Provider 下载与重装将在后续版本接入。".to_string()),
+        _ => return Err("未知管理操作。".to_string()),
+    }
+
+    Ok(OperationResult {
+        success: true,
+        message: format!("{} 已完成。", plan.title),
+        details,
+        transaction_path: Some(transaction.to_string_lossy().to_string()),
+        needs_rescan: true,
+    })
+}
+
+
+fn directory_size(path: &Path) -> u64 {
+    if !path.exists() { return 0; }
+    if path.is_file() { return path.metadata().map(|m| m.len()).unwrap_or(0); }
+    fs::read_dir(path).map(|entries| {
+        entries.flatten().map(|entry| directory_size(&entry.path())).sum()
+    }).unwrap_or(0)
+}
+
+#[tauri::command]
+fn purge_quarantine() -> Result<OperationResult, String> {
+    let transactions = app_root().join("transactions");
+    if !transactions.exists() {
+        return Ok(OperationResult { success: true, message: "隔离区为空。".to_string(), details: vec![], transaction_path: None, needs_rescan: false });
+    }
+    let mut bytes = 0u64;
+    let mut removed = 0u64;
+    for entry in fs::read_dir(&transactions).map_err(|e| e.to_string())?.flatten() {
+        let quarantine = entry.path().join("quarantine");
+        if quarantine.exists() {
+            bytes += directory_size(&quarantine);
+            fs::remove_dir_all(&quarantine).map_err(|e| format!("无法清理 {}：{e}", quarantine.display()))?;
+            removed += 1;
+        }
+    }
+    Ok(OperationResult {
+        success: true,
+        message: "隔离区清理完成。".to_string(),
+        details: vec![format!("清理 {} 个隔离目录，释放约 {:.2} MB。", removed, bytes as f64 / 1024.0 / 1024.0)],
+        transaction_path: Some(transactions.to_string_lossy().to_string()),
+        needs_rescan: false,
+    })
 }
 
 #[tauri::command]
@@ -933,7 +1725,7 @@ fn scan_environment() -> ScanReport {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![scan_environment])
+        .invoke_handler(tauri::generate_handler![scan_environment, get_management_capabilities, get_management_plan, execute_management_action, purge_quarantine])
         .run(tauri::generate_context!())
         .expect("error while running Jiuliu DevEnv");
 }
