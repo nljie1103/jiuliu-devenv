@@ -13,6 +13,8 @@ use std::{
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use winreg::{enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}, RegKey};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -144,6 +146,8 @@ struct ScanReport {
     issues: Vec<EnvironmentIssue>,
     environment_variables: Vec<EnvironmentVariable>,
     path_entries: Vec<String>,
+    user_path_entries: Vec<String>,
+    system_path_entries: Vec<String>,
     storage_paths: Vec<StoragePathInfo>,
 }
 
@@ -887,14 +891,35 @@ fn entry_rank(entry_type: &str) -> u8 {
     }
 }
 
+fn scan_metadata_collectors() -> Vec<ToolInstallation> {
+    // Metadata collectors are heavier than PATH probing (PowerShell / registry / SDK
+    // inventory). Run only two at once: this shortens total scan time without
+    // spawning a burst of expensive processes on low-end machines.
+    let collectors: [fn() -> Vec<ToolInstallation>; 6] = [
+        scan_registry_apps,
+        scan_appx_apps,
+        scan_dev_driver_services,
+        scan_visual_studio,
+        scan_windows_sdk,
+        scan_dotnet_details,
+    ];
+    let mut result = Vec::new();
+    for chunk in collectors.chunks(2) {
+        thread::scope(|scope| {
+            let handles = chunk.iter().copied().map(|collector| scope.spawn(collector)).collect::<Vec<_>>();
+            for handle in handles {
+                if let Ok(mut items) = handle.join() {
+                    result.append(&mut items);
+                }
+            }
+        });
+    }
+    result
+}
+
 fn scan_tools() -> Vec<ToolInstallation> {
     let mut items = scan_command_tools();
-    items.extend(scan_registry_apps());
-    items.extend(scan_appx_apps());
-    items.extend(scan_dev_driver_services());
-    items.extend(scan_visual_studio());
-    items.extend(scan_windows_sdk());
-    items.extend(scan_dotnet_details());
+    items.extend(scan_metadata_collectors());
 
     let mut items = dedupe_installations(items);
     items.sort_by(|a, b| {
@@ -912,11 +937,45 @@ fn path_entries() -> Vec<String> {
     env::var_os("PATH")
         .map(|value| {
             env::split_paths(&value)
-                .map(|path| path.to_string_lossy().trim().to_string())
+                .map(|path| path.to_string_lossy().trim().trim_matches('"').to_string())
                 .filter(|path| !path.is_empty())
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn split_path_value(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .map(|path| path.trim().trim_matches('"').to_string())
+        .filter(|path| !path.is_empty())
+        .collect()
+}
+
+#[cfg(windows)]
+fn scoped_path_entries() -> (Vec<String>, Vec<String>) {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let user = hkcu
+        .open_subkey("Environment")
+        .ok()
+        .and_then(|key| key.get_value::<String, _>("Path").ok())
+        .map(|value| split_path_value(&value))
+        .unwrap_or_default();
+
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let system = hklm
+        .open_subkey("SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment")
+        .ok()
+        .and_then(|key| key.get_value::<String, _>("Path").ok())
+        .map(|value| split_path_value(&value))
+        .unwrap_or_default();
+
+    (user, system)
+}
+
+#[cfg(not(windows))]
+fn scoped_path_entries() -> (Vec<String>, Vec<String>) {
+    (path_entries(), Vec::new())
 }
 
 fn environment_variables() -> Vec<EnvironmentVariable> {
@@ -941,7 +1000,79 @@ fn is_soft_missing_path(path: &str) -> bool {
         || lower.contains("\\windowsapps")
 }
 
-fn analyze(installations: &[ToolInstallation], paths: &[String], variables: &[EnvironmentVariable]) -> Vec<EnvironmentIssue> {
+fn normalize_path(path: &str) -> String {
+    path.trim()
+        .trim_matches('"')
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
+
+fn path_parent(path: &str) -> String {
+    Path::new(path)
+        .parent()
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn runtime_layout_root(family: &str, executable: &str) -> String {
+    let normalized = executable.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+
+    let marker_root = |marker: &str| -> Option<String> {
+        let pos = lower.find(marker)?;
+        let end = pos + marker.len();
+        Some(normalized[..end].trim_end_matches('\\').to_string())
+    };
+
+    if lower.contains("\\microsoft\\winget\\packages\\") {
+        return "WinGet Packages".to_string();
+    }
+    if lower.contains("\\common files\\oracle\\java\\javapath\\") {
+        return "Oracle Java javapath shim".to_string();
+    }
+    if family == "Python" {
+        if let Some(root) = marker_root("\\programs\\python") { return root; }
+        if let Some(root) = marker_root("\\pyenv") { return root; }
+    }
+    if family == "Java" {
+        if let Some(root) = marker_root("\\program files\\java") { return root; }
+        if let Some(root) = marker_root("\\temurin") { return root; }
+    }
+    if family == "Node.js" {
+        if let Some(root) = marker_root("\\nvm") { return root; }
+        if let Some(root) = marker_root("\\program files\\nodejs") { return root; }
+    }
+    if family == "Rust" {
+        if let Some(root) = marker_root("\\.cargo") { return root; }
+        if let Some(root) = marker_root("\\.rustup") { return root; }
+    }
+
+    Path::new(executable)
+        .parent()
+        .and_then(Path::parent)
+        .map(|value| value.to_string_lossy().to_string())
+        .unwrap_or_else(|| path_parent(executable))
+}
+
+fn version_token(value: &str) -> Option<String> {
+    value
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .find(|part| part.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) && part.contains('.'))
+        .map(|part| part.trim_matches('.').to_string())
+}
+
+fn first_real_for_tool<'a>(items: &'a [&ToolInstallation], tool: &str) -> Option<&'a ToolInstallation> {
+    items.iter().copied().find(|item| item.tool.eq_ignore_ascii_case(tool) && item.entry_type != "alias")
+}
+
+fn analyze(
+    installations: &[ToolInstallation],
+    paths: &[String],
+    user_paths: &[String],
+    system_paths: &[String],
+    variables: &[EnvironmentVariable],
+) -> Vec<EnvironmentIssue> {
     let mut issues = Vec::new();
     let mut grouped: BTreeMap<&str, Vec<&ToolInstallation>> = BTreeMap::new();
 
@@ -949,22 +1080,43 @@ fn analyze(installations: &[ToolInstallation], paths: &[String], variables: &[En
         grouped.entry(&item.family).or_default().push(item);
     }
 
-    for family in ["Python", "Node.js", "Java", "PHP", ".NET", "Go", "Rust", "Ruby", "Deno", "Bun"] {
+    const RUNTIMES: &[&str] = &["Python", "Node.js", "Java", "PHP", ".NET", "Go", "Rust", "Ruby", "Deno", "Bun"];
+    for family in RUNTIMES {
         let items = grouped.get(family).cloned().unwrap_or_default();
         let real_runtime = items
             .iter()
             .filter(|item| item.entry_type == "runtime" && item.source != "Windows App Alias")
             .copied()
             .collect::<Vec<_>>();
+
+        // Multiple versions are normal. They only become a health problem when the
+        // command entry points disagree or installations are scattered across unrelated roots.
         if real_runtime.len() > 1 {
             let active = real_runtime.iter().find(|item| item.active).map(|item| item.version.as_str()).unwrap_or("未知");
             issues.push(EnvironmentIssue {
                 level: "info".to_string(),
                 title: format!("{family} 检测到多个版本"),
-                description: format!("检测到 {} 个真实运行入口，当前生效：{active}。多版本本身是正常开发需求，不计入健康度扣分。", real_runtime.len()),
-                family: Some(family.to_string()),
+                description: format!("检测到 {} 个真实运行入口，当前生效：{active}。多版本本身是正常开发需求，不扣健康分。", real_runtime.len()),
+                family: Some((*family).to_string()),
                 penalty: 0,
             });
+
+            let mut roots = HashSet::new();
+            for item in &real_runtime {
+                let root = runtime_layout_root(family, &item.executable);
+                if !root.to_ascii_lowercase().contains("javapath shim") {
+                    roots.insert(normalize_path(&root));
+                }
+            }
+            if roots.len() > 1 {
+                issues.push(EnvironmentIssue {
+                    level: "warning".to_string(),
+                    title: format!("{family} 版本目录较分散"),
+                    description: format!("多个版本分布在 {} 个不同的管理根目录。多版本不扣分，但同一运行时散落在不同安装体系/目录会增加 PATH 与迁移维护成本。", roots.len()),
+                    family: Some((*family).to_string()),
+                    penalty: 4,
+                });
+            }
         }
 
         let aliases = items.iter().filter(|item| item.entry_type == "alias").count();
@@ -974,71 +1126,162 @@ fn analyze(installations: &[ToolInstallation], paths: &[String], variables: &[En
                 level: if alias_is_problem { "warning".to_string() } else { "info".to_string() },
                 title: if alias_is_problem { format!("{family} 只有系统别名") } else { format!("{family} 存在系统别名") },
                 description: if alias_is_problem {
-                    format!("检测到 {aliases} 个 Windows App Alias，但没有发现真实运行时。此时命令可能只会跳转 Microsoft Store。")
+                    format!("检测到 {aliases} 个 Windows App Alias，但没有发现真实运行时。命令可能只会跳转 Microsoft Store。")
                 } else {
                     format!("检测到 {aliases} 个 Windows App Alias，同时存在真实运行时；别名不计为独立版本，也不扣健康分。")
                 },
-                family: Some(family.to_string()),
+                family: Some((*family).to_string()),
                 penalty: if alias_is_problem { 5 } else { 0 },
             });
         }
-    }
 
-    let mut path_seen = HashSet::new();
-    for path in paths {
-        let normalized = path.trim_end_matches(&['\\', '/'][..]).to_lowercase();
-        if !normalized.is_empty() && !path_seen.insert(normalized) {
+        let install_records = items.iter().filter(|item| item.entry_type == "installation" || item.entry_type == "suite").count();
+        if install_records > 0 && real_runtime.is_empty() && ![".NET"].contains(family) {
             issues.push(EnvironmentIssue {
                 level: "warning".to_string(),
-                title: "PATH 存在重复项".to_string(),
-                description: format!("重复路径：{path}"),
-                family: None,
-                penalty: 5,
+                title: format!("{family} 已安装但没有可用命令入口"),
+                description: "检测到了安装记录，但当前 PATH / shim 中没有发现可直接调用的运行时。若这是有意的项目内隔离可以忽略，否则建议添加用户 PATH 或交给版本管理器接管。".to_string(),
+                family: Some((*family).to_string()),
+                penalty: 4,
             });
+        }
+
+        // Only compare commands that are expected to represent the same active toolchain.
+        if *family == "Python" {
+            if let (Some(a), Some(b)) = (first_real_for_tool(&items, "python"), first_real_for_tool(&items, "python3")) {
+                if let (Some(av), Some(bv)) = (version_token(&a.version), version_token(&b.version)) {
+                    if av != bv {
+                        issues.push(EnvironmentIssue {
+                            level: "warning".to_string(),
+                            title: "Python 命令入口版本不一致".to_string(),
+                            description: format!("python 当前识别为 {av}，python3 当前识别为 {bv}。多版本本身正常，但两个常用入口指向不同版本容易导致脚本与终端行为不一致。"),
+                            family: Some("Python".to_string()),
+                            penalty: 7,
+                        });
+                    }
+                }
+            }
+        }
+        if *family == "Java" {
+            if let (Some(java), Some(javac)) = (first_real_for_tool(&items, "java"), first_real_for_tool(&items, "javac")) {
+                if let (Some(jv), Some(jcv)) = (version_token(&java.version), version_token(&javac.version)) {
+                    if jv != jcv {
+                        issues.push(EnvironmentIssue {
+                            level: "error".to_string(),
+                            title: "Java / Javac 版本不一致".to_string(),
+                            description: format!("java 为 {jv}，javac 为 {jcv}。这通常表示 JRE/JDK 或 PATH 顺序不一致。"),
+                            family: Some("Java".to_string()),
+                            penalty: 10,
+                        });
+                    }
+                }
+            }
         }
     }
 
+    // PATH hygiene: aggregate duplicates instead of deducting once per repeated line.
+    let mut seen = HashSet::new();
+    let mut duplicates = Vec::new();
     for path in paths {
-        if path.contains('%') || Path::new(path).exists() {
+        let normalized = normalize_path(path);
+        if !normalized.is_empty() && !seen.insert(normalized) {
+            duplicates.push(path.clone());
+        }
+    }
+    if !duplicates.is_empty() {
+        issues.push(EnvironmentIssue {
+            level: "warning".to_string(),
+            title: "PATH 存在重复项".to_string(),
+            description: format!("发现 {} 个重复 PATH 条目。重复添加不会提供额外能力，只会增加解析混乱。示例：{}", duplicates.len(), duplicates.iter().take(3).cloned().collect::<Vec<_>>().join("；")),
+            family: None,
+            penalty: (2 + duplicates.len() as u8).min(8),
+        });
+    }
+
+    let user_set = user_paths.iter().map(|p| normalize_path(p)).filter(|p| !p.is_empty()).collect::<HashSet<_>>();
+    let system_set = system_paths.iter().map(|p| normalize_path(p)).filter(|p| !p.is_empty()).collect::<HashSet<_>>();
+    let cross_scope = user_set.intersection(&system_set).cloned().collect::<Vec<_>>();
+    if !cross_scope.is_empty() {
+        issues.push(EnvironmentIssue {
+            level: "warning".to_string(),
+            title: "用户 PATH 与系统 PATH 重复".to_string(),
+            description: format!("发现 {} 个目录同时添加到了用户 PATH 和系统 PATH。通常保留一个作用域即可，重复添加容易造成维护混乱。示例：{}", cross_scope.len(), cross_scope.iter().take(3).cloned().collect::<Vec<_>>().join("；")),
+            family: None,
+            penalty: (3 + cross_scope.len() as u8).min(8),
+        });
+    }
+
+    let mut missing = Vec::new();
+    for path in paths {
+        if path.contains('%') || Path::new(path).exists() || is_soft_missing_path(path) {
             continue;
         }
-        if is_soft_missing_path(path) {
-            issues.push(EnvironmentIssue {
-                level: "info".to_string(),
-                title: "PATH 目录当前不存在".to_string(),
-                description: format!("目录暂不存在：{path}。这是常见的按需生成目录，不计入健康度扣分。"),
-                family: None,
-                penalty: 0,
-            });
+        missing.push(path.clone());
+    }
+    if !missing.is_empty() {
+        issues.push(EnvironmentIssue {
+            level: "warning".to_string(),
+            title: "PATH 包含失效目录".to_string(),
+            description: format!("发现 {} 个当前不存在的 PATH 目录。示例：{}", missing.len(), missing.iter().take(3).cloned().collect::<Vec<_>>().join("；")),
+            family: None,
+            penalty: (2 + missing.len() as u8).min(10),
+        });
+    }
+
+    for path in paths.iter().filter(|path| is_soft_missing_path(path) && !Path::new(path).exists()) {
+        issues.push(EnvironmentIssue {
+            level: "info".to_string(),
+            title: "PATH 目录当前不存在".to_string(),
+            description: format!("目录暂不存在：{path}。这是常见的按需生成目录，不计入健康度扣分。"),
+            family: None,
+            penalty: 0,
+        });
+    }
+
+    // Environment variables: invalid homes are more important than having many versions.
+    for variable in variables {
+        let parts = if ["PYTHONPATH", "NODE_PATH"].contains(&variable.name.as_str()) {
+            split_path_value(&variable.value)
         } else {
+            vec![variable.value.clone()]
+        };
+        let invalid = parts.iter().filter(|value| !value.contains('%') && !Path::new(value).exists()).cloned().collect::<Vec<_>>();
+        if !invalid.is_empty() {
+            let penalty = if variable.name == "JAVA_HOME" { 10 } else { 6 };
             issues.push(EnvironmentIssue {
-                level: "warning".to_string(),
-                title: "PATH 包含失效目录".to_string(),
-                description: format!("目录不存在：{path}"),
-                family: None,
-                penalty: 3,
+                level: if variable.name == "JAVA_HOME" { "error".to_string() } else { "warning".to_string() },
+                title: format!("{} 指向无效目录", variable.name),
+                description: format!("无效值：{}", invalid.join("；")),
+                family: if variable.name.starts_with("JAVA") { Some("Java".to_string()) } else if variable.name.starts_with("PYTHON") { Some("Python".to_string()) } else { None },
+                penalty,
             });
         }
     }
 
-    if let Some(java_home) = variables.iter().find(|item| item.name == "JAVA_HOME") {
-        let java_exe = Path::new(&java_home.value).join("bin").join("java.exe");
-        if !java_exe.exists() {
-            issues.push(EnvironmentIssue {
-                level: "error".to_string(),
-                title: "JAVA_HOME 无效".to_string(),
-                description: format!("JAVA_HOME 指向 {}，但其中没有 bin\\java.exe。", java_home.value),
-                family: Some("Java".to_string()),
-                penalty: 18,
-            });
-        }
+    // System-drive concentration is a storage suggestion, not a health fault.
+    let c_drive_assets = installations.iter().filter(|item| {
+        let p = normalize_path(&item.executable);
+        !p.is_empty()
+            && p.starts_with("c:\\")
+            && !p.starts_with("c:\\windows\\")
+            && item.entry_type != "driver"
+            && item.entry_type != "runtime-component"
+    }).count();
+    if c_drive_assets >= 8 {
+        issues.push(EnvironmentIssue {
+            level: "info".to_string(),
+            title: "较多开发资产位于系统盘".to_string(),
+            description: format!("当前扫描到至少 {c_drive_assets} 条开发资产记录位于 C 盘。C 盘安装本身没有问题，也不扣健康分；后续安装大型 SDK、多个 Runtime 与工具链时会优先建议可配置的非系统盘目录。"),
+            family: None,
+            penalty: 0,
+        });
     }
 
     if issues.is_empty() {
         issues.push(EnvironmentIssue {
             level: "info".to_string(),
             title: "未发现明显冲突".to_string(),
-            description: "当前只读扫描范围内没有发现明显的 PATH 或环境变量冲突。".to_string(),
+            description: "当前扫描范围内没有发现明显的 PATH、入口、目录布局或环境变量冲突。".to_string(),
             family: None,
             penalty: 0,
         });
@@ -1058,13 +1301,24 @@ fn storage_paths() -> Vec<StoragePathInfo> {
     let framework_root = PathBuf::from(&local).join("org.jiuliu.devenv");
     let tauri_nsis = PathBuf::from(&local).join("tauri").join("NSIS");
 
+    // Keep small control data in LocalAppData, but do not force large runtimes,
+    // downloads and staging onto the system drive. D: is only a recommendation
+    // when it exists; the real installer will ask the user before creating it.
+    let system_drive = env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string()).to_ascii_lowercase();
+    let d_drive = PathBuf::from("D:\\");
+    let workspace_root = if system_drive != "d:" && d_drive.exists() {
+        PathBuf::from("D:\\JiuliuDevEnv")
+    } else {
+        app_root.join("workspace")
+    };
+
     let planned = [
-        ("app-root", "应用数据根目录", app_root.clone(), "配置、索引和所有 DevEnv 自有数据的唯一根目录", "DevEnv", "按需创建；卸载时可统一清理"),
-        ("environments", "托管环境目录", app_root.join("Environments"), "未来安装的 Python / Node / Java / PHP 等托管环境", "DevEnv", "仅首次安装环境时创建；可在 v0.2 改到 D 盘"),
-        ("shims", "Shim 目录", app_root.join("shims"), "未来 PATH 只加入这一处，用于版本切换", "DevEnv", "首次接管 Runtime 时创建"),
-        ("downloads", "下载目录", app_root.join("downloads"), "官方安装包下载与 .part 临时文件", "DevEnv", "默认安装成功后删除，可选保留缓存"),
-        ("cache", "元数据缓存", app_root.join("cache"), "版本列表、manifest 等可再生成数据", "DevEnv", "可随时清空，不影响已安装环境"),
-        ("staging", "安装过渡目录", app_root.join("staging"), "下载完成后的解压、校验与安装事务临时目录", "DevEnv", "安装成功/失败均自动清理；异常退出后下次启动回收"),
+        ("app-root", "应用数据根目录", app_root.clone(), "仅保存配置、索引、回滚记录和小型日志；避免大型环境挤占系统盘", "DevEnv", "按需创建；卸载时可统一清理"),
+        ("environments", "托管环境目录", workspace_root.join("Environments"), "未来安装的 Python / Node / Java / PHP 等托管环境；首次安装前允许修改", "DevEnv", "仅首次安装环境时创建；优先建议空间充足的非系统盘"),
+        ("shims", "Shim 目录", app_root.join("shims"), "PATH 只加入这一处，用于版本切换，避免每个版本重复写 PATH", "DevEnv", "首次接管 Runtime 时创建"),
+        ("downloads", "下载目录", workspace_root.join("downloads"), "官方安装包下载与 .part 临时文件", "DevEnv", "默认安装成功后删除，可选保留缓存"),
+        ("cache", "元数据缓存", workspace_root.join("cache"), "版本列表、manifest 等可再生成数据", "DevEnv", "可随时清空，不影响已安装环境"),
+        ("staging", "安装过渡目录", workspace_root.join("staging"), "下载完成后的解压、校验与安装事务临时目录", "DevEnv", "安装成功/失败均自动清理；异常退出后下次启动回收"),
         ("transactions", "回滚记录", app_root.join("transactions"), "PATH / 环境变量 / 安装事务变更记录", "DevEnv", "只有发生写操作时创建"),
         ("logs", "日志目录", app_root.join("logs"), "诊断和安装日志", "DevEnv", "按需创建并提供一键清理"),
     ];
@@ -1302,7 +1556,7 @@ fn management_plan_for(request: &ManagementRequest) -> ManagementPlan {
             steps.push(step("保存状态", "记录版本、路径、PATH 与关联信息。".to_string(), "safe"));
             steps.push(step("重新获取同版本", "从对应官方 Provider 获取并校验同版本安装包。".to_string(), "warning"));
             steps.push(step("恢复关联", "安装完成后恢复 PATH、shim 和项目关联。".to_string(), "warning"));
-            warnings.push("v0.2.1 只为 DevEnv 托管环境预留重装事务接口；外部环境需要对应官方 Provider 后才会开放。".to_string());
+            warnings.push("v0.2.2 只为 DevEnv 托管环境预留重装事务接口；外部环境需要对应官方 Provider 后才会开放。".to_string());
             (caps.can_reinstall, false, "重新安装", "保持版本和主要配置不变，重新部署环境本体。")
         }
         "uninstall" => {
@@ -1842,8 +2096,15 @@ fn build_scan_report() -> ScanReport {
     let started = Instant::now();
     let installations = scan_tools();
     let path_entries = path_entries();
+    let (user_path_entries, system_path_entries) = scoped_path_entries();
     let environment_variables = environment_variables();
-    let issues = analyze(&installations, &path_entries, &environment_variables);
+    let issues = analyze(
+        &installations,
+        &path_entries,
+        &user_path_entries,
+        &system_path_entries,
+        &environment_variables,
+    );
 
     ScanReport {
         generated_at: Utc::now().to_rfc3339(),
@@ -1858,6 +2119,8 @@ fn build_scan_report() -> ScanReport {
         issues,
         environment_variables,
         path_entries,
+        user_path_entries,
+        system_path_entries,
         storage_paths: storage_paths(),
     }
 }

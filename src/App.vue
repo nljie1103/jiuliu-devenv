@@ -375,7 +375,7 @@ onMounted(() => {
         </nav>
 
         <div class="border-t border-border p-2">
-          <div v-if="!collapsed" class="px-3 py-2 text-[11px] text-muted-foreground">v0.2.1 · 手动扫描 / 生命周期管理</div>
+          <div v-if="!collapsed" class="px-3 py-2 text-[11px] text-muted-foreground">v0.2.2 · 手动扫描 / 生命周期管理</div>
         </div>
       </aside>
 
@@ -401,7 +401,7 @@ onMounted(() => {
             <AppCard v-if="!report && !scanning" class="p-10 text-center">
               <RefreshCw class="mx-auto h-8 w-8 text-muted-foreground" />
               <h2 class="mt-4 text-lg font-semibold">尚未扫描这台电脑</h2>
-              <p class="mx-auto mt-2 max-w-xl text-sm leading-6 text-muted-foreground">为了保证启动速度，DevEnv 启动时不会自动扫描。点击后才会读取 PATH、注册表与开发工具版本；扫描采用最多 4 路并发，避免同时启动大量进程拖慢电脑。</p>
+              <p class="mx-auto mt-2 max-w-xl text-sm leading-6 text-muted-foreground">为了保证启动速度，DevEnv 启动时不会自动扫描。点击后才会读取 PATH、注册表与开发工具版本；扫描采用限流并发：命令探测最多 4 路、较重的注册表 / AppX / SDK 收集最多 2 路，不会一次性启动几十个进程。</p>
               <AppButton class="mt-5" :disabled="scanning" @click="scan"><RefreshCw class="h-4 w-4" />开始扫描</AppButton>
             </AppCard>
             <template v-else>
@@ -410,7 +410,7 @@ onMounted(() => {
                 <div class="flex items-start justify-between gap-4">
                   <div>
                     <p class="text-sm font-medium">环境健康度</p>
-                    <p class="mt-1 text-xs text-muted-foreground">只对真实故障与冲突扣分；Python / Node.js / Java / PHP 等多版本并存不扣分</p>
+                    <p class="mt-1 text-xs text-muted-foreground">多版本本身不扣分；只对入口不一致、目录分散、PATH 重复/失效和环境变量错误等真实混乱扣分</p>
                   </div>
                   <AppBadge :variant="(report?.healthScore ?? 0) >= 80 ? 'success' : (report?.healthScore ?? 0) >= 60 ? 'warning' : 'danger'">{{ scanning && !report ? '扫描中' : `${report?.healthScore ?? '--'} / 100` }}</AppBadge>
                 </div>
@@ -428,7 +428,8 @@ onMounted(() => {
                   <div class="flex justify-between gap-4"><span class="text-muted-foreground">用户</span><span class="truncate">{{ report?.username ?? '—' }}</span></div>
                   <div class="flex justify-between gap-4"><span class="text-muted-foreground">开发资产</span><span>{{ assetCount }}</span></div>
                   <div class="flex justify-between gap-4"><span class="text-muted-foreground">扫描记录</span><span>{{ report?.installations.length ?? 0 }}</span></div>
-                  <div class="flex justify-between gap-4"><span class="text-muted-foreground">PATH 项</span><span>{{ report?.pathEntries.length ?? 0 }}</span></div>
+                  <div class="flex justify-between gap-4"><span class="text-muted-foreground">PATH 总项</span><span>{{ report?.pathEntries.length ?? 0 }}</span></div>
+                  <div class="flex justify-between gap-4"><span class="text-muted-foreground">用户 / 系统 PATH</span><span>{{ report?.userPathEntries.length ?? 0 }} / {{ report?.systemPathEntries.length ?? 0 }}</span></div>
                   <div class="flex justify-between gap-4"><span class="text-muted-foreground">扫描耗时</span><span>{{ report ? `${(report.scanDurationMs / 1000).toFixed(2)} s` : '—' }}</span></div>
                 </div>
               </AppCard>
@@ -469,7 +470,7 @@ onMounted(() => {
               <div class="mt-3 space-y-2">
                 <div v-for="issue in report?.issues.filter((item) => item.level !== 'info').slice(0, 6)" :key="issue.title + issue.description" class="flex gap-3 rounded-lg border border-border p-3">
                   <CircleAlert class="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
-                  <div class="min-w-0"><p class="text-sm font-medium">{{ issue.title }}</p><p class="mt-1 text-xs leading-5 text-muted-foreground">{{ issue.description }}</p></div>
+                  <div class="min-w-0 flex-1"><div class="flex items-center gap-2"><p class="text-sm font-medium">{{ issue.title }}</p><AppBadge v-if="issue.penalty > 0" variant="warning">-{{ issue.penalty }}</AppBadge></div><p class="mt-1 text-xs leading-5 text-muted-foreground">{{ issue.description }}</p></div>
                 </div>
                 <div v-if="report && issueCount === 0" class="flex gap-3 rounded-lg border border-border p-4"><CheckCircle2 class="h-4 w-4 text-emerald-500" /><span class="text-sm">暂未发现明显环境冲突。</span></div>
               </div>
@@ -516,7 +517,7 @@ onMounted(() => {
               </AppCard>
             </div>
 
-            <AppCard v-else class="mt-3 p-10 text-center"><component :is="categories.find((item) => item.id === installedCategory)?.icon ?? Boxes" class="mx-auto h-7 w-7 text-muted-foreground" /><p class="mt-3 text-sm font-medium">当前分类暂无已识别资产</p><p class="mt-1 text-xs text-muted-foreground">v0.2.1 已扩大扫描范围，后续仍会继续补充更多应用识别规则。</p></AppCard>
+            <AppCard v-else class="mt-3 p-10 text-center"><component :is="categories.find((item) => item.id === installedCategory)?.icon ?? Boxes" class="mx-auto h-7 w-7 text-muted-foreground" /><p class="mt-3 text-sm font-medium">当前分类暂无已识别资产</p><p class="mt-1 text-xs text-muted-foreground">v0.2.2 已扩大扫描范围，后续仍会继续补充更多应用识别规则。</p></AppCard>
             </template>
           </template>
 

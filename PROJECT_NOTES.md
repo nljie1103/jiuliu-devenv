@@ -1,10 +1,10 @@
-# v0.2.1 开发说明
+# v0.2.2 开发说明
 
 ## 产品阶段
 
 v0.1.x：开发资产扫描器。
 
-v0.2.1：Environment Lifecycle Manager 基础版。
+v0.2.2：Environment Lifecycle Manager 基础版。
 
 ## 生命周期原则
 
@@ -13,7 +13,7 @@ v0.2.1：Environment Lifecycle Manager 基础版。
 - 无法可靠静默卸载：允许用户选择回退官方卸载器，官方卸载结束后 DevEnv 再做高置信度残留处理。
 - 复杂安装器型软件：不得直接 Move 文件夹伪装成迁移。
 
-## v0.2.1 真实写操作
+## v0.2.2 真实写操作
 
 - 用户 PATH：直接通过 Windows Environment API（PowerShell / .NET）修改。
 - 系统 PATH：按操作创建临时事务脚本并通过 UAC 提权；执行后删除临时脚本。
@@ -32,14 +32,16 @@ v0.2.1：Environment Lifecycle Manager 基础版。
 
 未来下载、缓存、staging、Environments 仍按“用到才创建”原则。
 
-## 扫描策略（v0.2.1）
+## 扫描策略（v0.2.2）
 
 - 启动阶段零自动扫描；只有用户手动触发。
 - PATH 命令解析由 Rust 直接完成，避免每个 ToolSpec 启动一个 `where.exe`。
-- 版本探测使用最多 4 路并发，控制 CPU / 磁盘峰值。
+- 版本探测使用最多 4 路并发；注册表 / AppX / SDK 等较重元数据收集最多 2 路并发，控制 CPU / 磁盘峰值。
 - Windows App Alias 不执行。
 - 扫描命令在 Tauri 后台 blocking task 中运行。
-- 多 Runtime 版本不属于健康问题；健康度只评价真实故障和冲突。
+- 多 Runtime 版本不属于健康问题；健康度只评价真实故障和冲突：入口版本不一致、目录布局分散、PATH 重复/失效、用户/系统 PATH 重复、关键环境变量失效。
+- 用户 PATH 与系统 PATH 分开读取；“未写系统 PATH”不是故障，重复写两个作用域才是问题。
+- C 盘集中度只作为容量建议，不直接扣分。托管环境 / downloads / cache / staging 的规划目录优先建议非系统盘；配置、shim、事务和小日志仍放 LocalAppData。
 - 普通扫描只做定向开发驱动/服务识别，不做全量 PnP/WMI 驱动遍历，避免低配电脑卡顿。
 
 ## 扫描器修复

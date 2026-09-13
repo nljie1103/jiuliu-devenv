@@ -67,6 +67,8 @@ export interface ScanReport {
   issues: EnvironmentIssue[]
   environmentVariables: EnvironmentVariable[]
   pathEntries: string[]
+  userPathEntries: string[]
+  systemPathEntries: string[]
   storagePaths: StoragePathInfo[]
 }
 

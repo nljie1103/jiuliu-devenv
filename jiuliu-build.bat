@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 color 07
-title Jiuliu Build - v0.2.1
+title Jiuliu Build - v0.2.2
 
 set "APP_EXE=%CD%\src-tauri\target\release\jiuliu-devenv.exe"
 set "OUTPUT_DIR=%CD%\release-output"
@@ -12,7 +12,7 @@ set "TAURI_NSIS=%LOCALAPPDATA%\tauri\NSIS"
 if not exist "%OUTPUT_DIR%" mkdir "%OUTPUT_DIR%"
 
 echo ============================================================
-echo   Jiuliu DevEnv v0.2.1 - Release Builder
+echo   Jiuliu DevEnv v0.2.2 - Release Builder
 echo ============================================================
 echo.
 
@@ -42,10 +42,10 @@ echo [2/3] Building application executable...
 call pnpm tauri build --no-bundle
 if errorlevel 1 goto :failed
 if not exist "%APP_EXE%" goto :missing_exe
-copy /Y "%APP_EXE%" "%OUTPUT_DIR%\Jiuliu-DevEnv-v0.2.1.exe" >nul
+copy /Y "%APP_EXE%" "%OUTPUT_DIR%\Jiuliu-DevEnv-v0.2.2.exe" >nul
 if errorlevel 1 goto :failed
 echo [OK] Application executable created.
-echo     %OUTPUT_DIR%\Jiuliu-DevEnv-v0.2.1.exe
+echo     %OUTPUT_DIR%\Jiuliu-DevEnv-v0.2.2.exe
 echo.
 
 echo [3/3] Checking offline NSIS cache...
