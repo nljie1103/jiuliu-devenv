@@ -42,6 +42,7 @@ const page = ref<Page>('home')
 const collapsed = ref(false)
 const scanning = ref(false)
 const scanError = ref('')
+const scanStale = ref(false)
 const report = ref<ScanReport | null>(null)
 const dark = ref(window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false)
 const installedCategory = ref<CategoryId>('runtime')
@@ -72,7 +73,7 @@ const categories = [
   { id: 'ide' as const, label: 'IDE / 编辑器', sublabel: 'IDE & Editor', icon: MonitorCog, description: '代码编辑器与集成开发环境' },
   { id: 'ai' as const, label: 'AI 开发工具', sublabel: 'AI Tools', icon: Sparkles, description: 'AI 编程客户端与命令行工具' },
   { id: 'devtools' as const, label: '基础开发工具', sublabel: 'Dev Tools', icon: SquareTerminal, description: '版本控制、终端、容器与系统工具' },
-  { id: 'sdk' as const, label: '服务与 SDK', sublabel: 'Services & SDK', icon: ServerCog, description: '数据库、GPU、移动与云平台 SDK' },
+  { id: 'sdk' as const, label: '服务 / SDK / 驱动', sublabel: 'Services, SDK & Drivers', icon: ServerCog, description: '数据库、GPU、移动 SDK、抓包驱动与开发设备驱动' },
 ]
 
 const catalog = [
@@ -101,9 +102,8 @@ const catalog = [
   { family: 'JetBrains', category: 'ide' as const, description: 'IDEA、PyCharm、CLion、Rider 等 IDE。', status: '后续' },
   { family: 'Zed', category: 'ide' as const, description: 'Zed 编辑器。', status: '后续' },
 
-  { family: 'Codex', category: 'ai' as const, description: 'Codex CLI / Desktop 等 AI 编程工具。', status: '后续' },
   { family: 'Claude Code', category: 'ai' as const, description: 'Claude Code CLI 与桌面工具。', status: '后续' },
-  { family: 'ChatGPT', category: 'ai' as const, description: 'ChatGPT Desktop 安装与版本检测。', status: '后续' },
+  { family: 'ChatGPT', category: 'ai' as const, description: 'ChatGPT Desktop（含 Codex）与 Codex CLI 配套工具。', status: '后续' },
   { family: 'WorkBuddy', category: 'ai' as const, description: 'WorkBuddy 开发工具检测与管理。', status: '后续' },
   { family: 'Gemini CLI', category: 'ai' as const, description: 'Gemini CLI 与相关开发工具。', status: '后续' },
 
@@ -114,12 +114,21 @@ const catalog = [
   { family: 'WSL', category: 'devtools' as const, description: 'WSL 版本、发行版与默认实例。', status: '后续' },
   { family: 'Docker', category: 'devtools' as const, description: 'Docker Desktop / Engine / Compose。', status: '后续' },
   { family: 'Podman', category: 'devtools' as const, description: 'Podman Desktop / CLI。', status: '后续' },
+  { family: 'VMware', category: 'devtools' as const, description: 'VMware Workstation / Player、虚拟网卡与相关服务。', status: '后续' },
+  { family: 'VirtualBox', category: 'devtools' as const, description: 'VirtualBox 虚拟机、网络组件与驱动。', status: '后续' },
+  { family: 'Wireshark', category: 'devtools' as const, description: 'Wireshark 抓包工具及 Npcap 依赖。', status: '后续' },
+  { family: 'Fiddler', category: 'devtools' as const, description: 'Fiddler Classic / Everywhere 与代理调试环境。', status: '后续' },
+  { family: 'Charles Proxy', category: 'devtools' as const, description: 'Charles HTTP/HTTPS 调试代理。', status: '后续' },
+  { family: 'Burp Suite', category: 'devtools' as const, description: 'Burp Suite Web 调试与安全测试工具。', status: '后续' },
 
   { family: 'Android SDK', category: 'sdk' as const, description: 'Android SDK、platform-tools 与 ADB。', status: '后续' },
   { family: 'CUDA', category: 'sdk' as const, description: 'CUDA Toolkit、驱动兼容与 cuDNN。', status: '后续' },
   { family: 'MySQL', category: 'sdk' as const, description: 'MySQL Server / Client 与服务状态。', status: '后续' },
   { family: 'PostgreSQL', category: 'sdk' as const, description: 'PostgreSQL Server / Client 与服务状态。', status: '后续' },
   { family: 'Redis', category: 'sdk' as const, description: 'Redis Server / Client。', status: '后续' },
+  { family: 'Npcap / WinPcap', category: 'sdk' as const, description: 'Wireshark 等抓包工具使用的网络捕获驱动。', status: '后续' },
+  { family: 'Apple Mobile Device', category: 'sdk' as const, description: 'iPhone / iPad USB 通信与开发相关组件。', status: '后续' },
+  { family: 'Android USB Driver', category: 'sdk' as const, description: 'ADB / Fastboot 设备连接相关 USB 驱动。', status: '后续' },
   { family: 'AWS / Azure / GCloud', category: 'sdk' as const, description: '常见云平台 CLI 与 SDK。', status: '后续' },
 ]
 
@@ -212,6 +221,7 @@ function entryTypeLabel(value: string) {
     application: '桌面应用',
     cli: 'CLI',
     service: '服务 / CLI',
+    driver: '驱动 / 系统组件',
   }
   return labels[value] ?? value
 }
@@ -226,6 +236,7 @@ async function scan() {
   scanError.value = ''
   try {
     report.value = await invoke<ScanReport>('scan_environment')
+    scanStale.value = false
   } catch (error) {
     scanError.value = String(error)
   } finally {
@@ -310,7 +321,7 @@ async function executeManagement() {
       interactiveFallback: interactiveFallback.value,
     }
     operationResult.value = await invoke<OperationResult>('execute_management_action', { request })
-    if (operationResult.value.needsRescan) await scan()
+    if (operationResult.value.needsRescan) scanStale.value = true
   } catch (error) {
     managementError.value = String(error)
   } finally {
@@ -325,7 +336,7 @@ async function purgeQuarantine() {
   try {
     const result = await invoke<OperationResult>('purge_quarantine')
     storageMessage.value = [result.message, ...result.details].join(' ')
-    await scan()
+    scanStale.value = true
   } catch (error) {
     storageMessage.value = String(error)
   } finally {
@@ -339,8 +350,8 @@ function setDark(value: boolean) {
 }
 
 onMounted(() => {
+  // Startup must stay instant and quiet. Scanning is only started by an explicit user action.
   setDark(dark.value)
-  void scan()
 })
 </script>
 
@@ -364,7 +375,7 @@ onMounted(() => {
         </nav>
 
         <div class="border-t border-border p-2">
-          <div v-if="!collapsed" class="px-3 py-2 text-[11px] text-muted-foreground">v0.2.0 · 生命周期管理基础版</div>
+          <div v-if="!collapsed" class="px-3 py-2 text-[11px] text-muted-foreground">v0.2.1 · 手动扫描 / 生命周期管理</div>
         </div>
       </aside>
 
@@ -374,22 +385,32 @@ onMounted(() => {
             <h1 class="text-base font-semibold">{{ nav.find((item) => item.id === page)?.label }}</h1>
             <p v-if="page === 'home'" class="text-xs text-muted-foreground">查看这台 Windows 的开发资产与环境状态</p>
           </div>
-          <AppButton v-if="page === 'home' || page === 'installed'" variant="outline" size="sm" :disabled="scanning" @click="scan">
-            <RefreshCw class="h-3.5 w-3.5" :class="scanning ? 'animate-spin' : ''" />
-            {{ scanning ? '正在扫描' : '重新扫描' }}
-          </AppButton>
+          <div v-if="page === 'home' || page === 'installed'" class="flex items-center gap-2">
+            <AppBadge v-if="scanStale && report" variant="warning">结果已变化，请手动扫描</AppBadge>
+            <AppButton variant="outline" size="sm" :disabled="scanning" @click="scan">
+              <RefreshCw class="h-3.5 w-3.5" :class="scanning ? 'animate-spin' : ''" />
+              {{ scanning ? '正在扫描' : report ? '重新扫描' : '扫描环境' }}
+            </AppButton>
+          </div>
         </header>
 
         <div class="mx-auto max-w-[1320px] p-6">
           <div v-if="scanError" class="mb-5 rounded-lg border border-red-500/20 bg-red-500/10 p-4 text-sm text-red-600 dark:text-red-400">扫描失败：{{ scanError }}</div>
 
           <template v-if="page === 'home'">
+            <AppCard v-if="!report && !scanning" class="p-10 text-center">
+              <RefreshCw class="mx-auto h-8 w-8 text-muted-foreground" />
+              <h2 class="mt-4 text-lg font-semibold">尚未扫描这台电脑</h2>
+              <p class="mx-auto mt-2 max-w-xl text-sm leading-6 text-muted-foreground">为了保证启动速度，DevEnv 启动时不会自动扫描。点击后才会读取 PATH、注册表与开发工具版本；扫描采用最多 4 路并发，避免同时启动大量进程拖慢电脑。</p>
+              <AppButton class="mt-5" :disabled="scanning" @click="scan"><RefreshCw class="h-4 w-4" />开始扫描</AppButton>
+            </AppCard>
+            <template v-else>
             <div class="grid gap-4 lg:grid-cols-[1.3fr_.7fr]">
               <AppCard class="p-5">
                 <div class="flex items-start justify-between gap-4">
                   <div>
                     <p class="text-sm font-medium">环境健康度</p>
-                    <p class="mt-1 text-xs text-muted-foreground">只对真实冲突扣分；系统别名和按需目录采用较低或零权重</p>
+                    <p class="mt-1 text-xs text-muted-foreground">只对真实故障与冲突扣分；Python / Node.js / Java / PHP 等多版本并存不扣分</p>
                   </div>
                   <AppBadge :variant="(report?.healthScore ?? 0) >= 80 ? 'success' : (report?.healthScore ?? 0) >= 60 ? 'warning' : 'danger'">{{ scanning && !report ? '扫描中' : `${report?.healthScore ?? '--'} / 100` }}</AppBadge>
                 </div>
@@ -408,6 +429,7 @@ onMounted(() => {
                   <div class="flex justify-between gap-4"><span class="text-muted-foreground">开发资产</span><span>{{ assetCount }}</span></div>
                   <div class="flex justify-between gap-4"><span class="text-muted-foreground">扫描记录</span><span>{{ report?.installations.length ?? 0 }}</span></div>
                   <div class="flex justify-between gap-4"><span class="text-muted-foreground">PATH 项</span><span>{{ report?.pathEntries.length ?? 0 }}</span></div>
+                  <div class="flex justify-between gap-4"><span class="text-muted-foreground">扫描耗时</span><span>{{ report ? `${(report.scanDurationMs / 1000).toFixed(2)} s` : '—' }}</span></div>
                 </div>
               </AppCard>
             </div>
@@ -452,9 +474,17 @@ onMounted(() => {
                 <div v-if="report && issueCount === 0" class="flex gap-3 rounded-lg border border-border p-4"><CheckCircle2 class="h-4 w-4 text-emerald-500" /><span class="text-sm">暂未发现明显环境冲突。</span></div>
               </div>
             </div>
+            </template>
           </template>
 
           <template v-else-if="page === 'installed'">
+            <AppCard v-if="!report && !scanning" class="p-10 text-center">
+              <Boxes class="mx-auto h-8 w-8 text-muted-foreground" />
+              <h2 class="mt-4 text-lg font-semibold">需要先手动扫描</h2>
+              <p class="mt-2 text-sm text-muted-foreground">启动不会自动扫描；扫描完成后再按六大分类展示已安装开发资产。</p>
+              <AppButton class="mt-5" @click="scan"><RefreshCw class="h-4 w-4" />扫描环境</AppButton>
+            </AppCard>
+            <template v-else>
             <div class="mb-5">
               <h2 class="text-lg font-semibold">已安装环境</h2>
               <p class="mt-1 text-sm text-muted-foreground">先按分类筛选，再用卡片查看产品；版本、路径、别名和配套工具只在详情中展开。</p>
@@ -486,7 +516,8 @@ onMounted(() => {
               </AppCard>
             </div>
 
-            <AppCard v-else class="mt-3 p-10 text-center"><component :is="categories.find((item) => item.id === installedCategory)?.icon ?? Boxes" class="mx-auto h-7 w-7 text-muted-foreground" /><p class="mt-3 text-sm font-medium">当前分类暂无已识别资产</p><p class="mt-1 text-xs text-muted-foreground">v0.2.0 已扩大扫描范围，后续仍会继续补充更多应用识别规则。</p></AppCard>
+            <AppCard v-else class="mt-3 p-10 text-center"><component :is="categories.find((item) => item.id === installedCategory)?.icon ?? Boxes" class="mx-auto h-7 w-7 text-muted-foreground" /><p class="mt-3 text-sm font-medium">当前分类暂无已识别资产</p><p class="mt-1 text-xs text-muted-foreground">v0.2.1 已扩大扫描范围，后续仍会继续补充更多应用识别规则。</p></AppCard>
+            </template>
           </template>
 
           <template v-else-if="page === 'install'">
@@ -510,7 +541,7 @@ onMounted(() => {
           </template>
 
           <template v-else>
-            <div class="mb-5"><h2 class="text-lg font-semibold">设置</h2><p class="mt-1 text-sm text-muted-foreground">目录必须透明、可解释、有生命周期。只有真正执行管理写操作时才按需创建 transactions；其余目录仍保持按需创建。</p></div>
+            <div class="mb-5"><h2 class="text-lg font-semibold">设置</h2><p class="mt-1 text-sm text-muted-foreground">启动不自动扫描；目录必须透明、可解释、有生命周期。只有真正执行管理写操作时才按需创建 transactions；其余目录仍保持按需创建。</p></div>
 
             <AppCard class="p-5">
               <div class="flex items-start gap-3">

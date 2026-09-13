@@ -2,11 +2,13 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashSet},
     env,
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
+    thread,
+    time::Instant,
 };
 
 #[cfg(windows)]
@@ -133,6 +135,7 @@ struct StoragePathInfo {
 #[serde(rename_all = "camelCase")]
 struct ScanReport {
     generated_at: String,
+    scan_duration_ms: u128,
     hostname: String,
     username: String,
     os: String,
@@ -194,7 +197,7 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec { command: "cursor", family: "Cursor", category: "ide", entry_type: "application", args: &["--version"], primary: true },
     ToolSpec { command: "zed", family: "Zed", category: "ide", entry_type: "application", args: &["--version"], primary: true },
 
-    ToolSpec { command: "codex", family: "Codex", category: "ai", entry_type: "cli", args: &["--version"], primary: true },
+    ToolSpec { command: "codex", family: "ChatGPT", category: "ai", entry_type: "companion", args: &["--version"], primary: false },
     ToolSpec { command: "claude", family: "Claude Code", category: "ai", entry_type: "cli", args: &["--version"], primary: true },
     ToolSpec { command: "gemini", family: "Gemini CLI", category: "ai", entry_type: "cli", args: &["--version"], primary: true },
     ToolSpec { command: "aider", family: "Aider", category: "ai", entry_type: "cli", args: &["--version"], primary: true },
@@ -221,9 +224,42 @@ const TOOLS: &[ToolSpec] = &[
     ToolSpec { command: "gcloud", family: "Google Cloud CLI", category: "sdk", entry_type: "cli", args: &["--version"], primary: true },
 ];
 
+fn decode_output_bytes(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+
+    // A number of Windows tools (notably wsl.exe on some builds) emit UTF-16
+    // when stdout is redirected. Detect BOM first, then the characteristic NUL pattern.
+    let utf16_le = bytes.starts_with(&[0xFF, 0xFE])
+        || (bytes.len() >= 8 && bytes.iter().skip(1).step_by(2).filter(|value| **value == 0).count() * 3 > bytes.len() / 2);
+    if utf16_le {
+        let start = if bytes.starts_with(&[0xFF, 0xFE]) { 2 } else { 0 };
+        let words = bytes[start..]
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect::<Vec<_>>();
+        return String::from_utf16_lossy(&words).trim_matches('\u{feff}').to_string();
+    }
+
+    let utf16_be = bytes.starts_with(&[0xFE, 0xFF]);
+    if utf16_be {
+        let words = bytes[2..]
+            .chunks_exact(2)
+            .map(|chunk| u16::from_be_bytes([chunk[0], chunk[1]]))
+            .collect::<Vec<_>>();
+        return String::from_utf16_lossy(&words).trim_matches('\u{feff}').to_string();
+    }
+
+    match String::from_utf8(bytes.to_vec()) {
+        Ok(value) => value,
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
 fn output_text(output: &Output) -> String {
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = decode_output_bytes(&output.stdout).trim().to_string();
+    let stderr = decode_output_bytes(&output.stderr).trim().to_string();
     if stdout.is_empty() { stderr } else { stdout }
 }
 
@@ -247,13 +283,15 @@ fn path_command_output(path: &str, args: &[&str]) -> Option<Output> {
         .to_ascii_lowercase();
 
     if extension == "cmd" || extension == "bat" {
-        let mut line = format!("\"{}\"", path.replace('"', "\"\""));
+        // `call` + `/q` prevents cmd wrappers (VS Code/Cursor/npm etc.) from
+        // echoing their own command line into captured stdout.
+        let mut line = format!("call \"{}\"", path.replace('"', "\"\""));
         for arg in args {
             line.push(' ');
             line.push_str(&quote_cmd_arg(arg));
         }
         hidden_command("cmd.exe")
-            .args(["/d", "/s", "/c", &line])
+            .args(["/d", "/q", "/c", &line])
             .output()
             .ok()
     } else {
@@ -276,36 +314,45 @@ fn run_command_version(path: &str, args: &[&str]) -> String {
 }
 
 fn where_paths(command: &str) -> Vec<String> {
-    let output = match command_output("where.exe", &[command]) {
-        Some(output) if output.status.success() => output,
-        _ => return Vec::new(),
-    };
-
-    let raw = String::from_utf8_lossy(&output.stdout)
-        .lines()
+    // Avoid launching where.exe once for every tool. Resolving directly from PATH
+    // removes dozens of short-lived processes and is substantially cheaper.
+    let has_extension = Path::new(command).extension().is_some();
+    let pathext = env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+    let extensions = pathext
+        .split(';')
         .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
+        .filter(|value| !value.is_empty())
+        .map(|value| value.to_ascii_lowercase())
         .collect::<Vec<_>>();
 
-    let lowered = raw.iter().map(|value| value.to_lowercase()).collect::<HashSet<_>>();
+    let Some(path_value) = env::var_os("PATH") else { return Vec::new(); };
     let mut seen = HashSet::new();
     let mut result = Vec::new();
 
-    for path in raw {
-        let p = Path::new(&path);
-        let has_extension = p.extension().is_some();
-        if !has_extension {
-            let cmd_twin = format!("{}.cmd", path).to_lowercase();
-            let bat_twin = format!("{}.bat", path).to_lowercase();
-            if lowered.contains(&cmd_twin) || lowered.contains(&bat_twin) {
-                continue;
+    for directory in env::split_paths(&path_value) {
+        let directory = PathBuf::from(directory.to_string_lossy().trim().trim_matches('"').to_string());
+        if directory.as_os_str().is_empty() {
+            continue;
+        }
+
+        let mut candidates = Vec::new();
+        if has_extension {
+            candidates.push(directory.join(command));
+        } else {
+            for extension in &extensions {
+                candidates.push(directory.join(format!("{command}{extension}")));
             }
         }
 
-        let key = path.to_lowercase();
-        if seen.insert(key) {
-            result.push(path);
+        for candidate in candidates {
+            if !candidate.exists() {
+                continue;
+            }
+            let text = candidate.to_string_lossy().to_string();
+            let key = text.to_ascii_lowercase();
+            if seen.insert(key) {
+                result.push(text);
+            }
         }
     }
 
@@ -336,34 +383,60 @@ fn path_source(path: &str) -> String {
     }
 }
 
-fn scan_command_tools() -> Vec<ToolInstallation> {
+fn scan_tool_spec(spec: ToolSpec) -> Vec<ToolInstallation> {
     let mut installations = Vec::new();
-    let mut active_family = HashSet::new();
-    let mut seen = HashSet::new();
+    let mut active_assigned = false;
 
-    for spec in TOOLS {
-        for path in where_paths(spec.command) {
-            let version = run_command_version(&path, spec.args);
-            let alias = is_windows_app_alias(&path) || looks_like_failed_alias(&version);
-            let entry_type = if alias { "alias" } else { spec.entry_type };
-            let active = spec.primary && !alias && active_family.insert(spec.family.to_string());
-            let key = format!("{}|{}|{}", spec.family, path.to_lowercase(), entry_type);
-            if !seen.insert(key) {
-                continue;
+    for path in where_paths(spec.command) {
+        let path_alias = is_windows_app_alias(&path);
+        // Never execute Windows App Execution Alias stubs just to identify them.
+        let version = if path_alias { String::new() } else { run_command_version(&path, spec.args) };
+        let alias = path_alias || looks_like_failed_alias(&version);
+        let entry_type = if alias { "alias" } else { spec.entry_type };
+        let active = spec.primary && !alias && !active_assigned;
+        if active { active_assigned = true; }
+
+        installations.push(ToolInstallation {
+            tool: spec.command.to_string(),
+            family: spec.family.to_string(),
+            category: spec.category.to_string(),
+            entry_type: entry_type.to_string(),
+            executable: path.clone(),
+            version: if alias {
+                "Windows App Alias".to_string()
+            } else if version.is_empty() {
+                "已检测到".to_string()
+            } else {
+                version
+            },
+            source: path_source(&path),
+            active,
+            note: if alias { Some("系统应用执行别名，不是独立安装版本。".to_string()) } else { None },
+        });
+    }
+
+    installations
+}
+
+fn scan_command_tools() -> Vec<ToolInstallation> {
+    // Bounded parallelism: four probes at a time. Fully sequential probing is slow,
+    // while launching every CLI simultaneously causes CPU/disk spikes on weaker PCs.
+    const MAX_PARALLEL: usize = 4;
+    let mut installations = Vec::new();
+
+    for chunk in TOOLS.chunks(MAX_PARALLEL) {
+        thread::scope(|scope| {
+            let handles = chunk
+                .iter()
+                .copied()
+                .map(|spec| scope.spawn(move || scan_tool_spec(spec)))
+                .collect::<Vec<_>>();
+            for handle in handles {
+                if let Ok(mut items) = handle.join() {
+                    installations.append(&mut items);
+                }
             }
-
-            installations.push(ToolInstallation {
-                tool: spec.command.to_string(),
-                family: spec.family.to_string(),
-                category: spec.category.to_string(),
-                entry_type: entry_type.to_string(),
-                executable: path.clone(),
-                version: if version.is_empty() { "已检测到".to_string() } else { version },
-                source: path_source(&path),
-                active,
-                note: if alias { Some("系统应用执行别名，不是独立安装版本。".to_string()) } else { None },
-            });
-        }
+        });
     }
 
     installations
@@ -378,7 +451,7 @@ fn powershell_json(script: &str) -> Option<Value> {
         return None;
     }
 
-    let text = String::from_utf8_lossy(&output.stdout)
+    let text = decode_output_bytes(&output.stdout)
         .trim_start_matches('\u{feff}')
         .trim()
         .to_string();
@@ -420,6 +493,7 @@ fn classify_installed_app(display_name: &str) -> Option<(String, String)> {
     if lower.contains("sublime text") { return exact("Sublime Text", "ide"); }
     if lower.contains("notepad++") { return exact("Notepad++", "ide"); }
     if lower.contains("010 editor") { return exact("010 Editor", "ide"); }
+    if lower.contains("visual studio build tools") || lower.contains("visual studio 生成工具") { return exact("MSVC", "toolchain"); }
     if lower.contains("visual studio") && !lower.contains("installer") && !lower.contains("build tools") {
         return exact("Visual Studio", "ide");
     }
@@ -427,12 +501,23 @@ fn classify_installed_app(display_name: &str) -> Option<(String, String)> {
     if lower.contains("chatgpt") { return exact("ChatGPT", "ai"); }
     if lower.contains("claude") { return exact("Claude", "ai"); }
     if lower.contains("workbuddy") { return exact("WorkBuddy", "ai"); }
-    if lower.contains("codex") { return exact("Codex", "ai"); }
+    if lower.contains("codex") || lower.contains("openai.codex") { return exact("ChatGPT", "ai"); }
     if lower.contains("gemini") { return exact("Gemini", "ai"); }
 
     if lower.contains("docker desktop") { return exact("Docker", "devtools"); }
     if lower.contains("podman") { return exact("Podman", "devtools"); }
     if lower == "git" || lower.starts_with("git version") { return exact("Git", "devtools"); }
+    if lower.contains("vmware workstation") || lower.contains("vmware player") { return exact("VMware", "devtools"); }
+    if lower.contains("virtualbox") { return exact("VirtualBox", "devtools"); }
+    if lower.contains("wireshark") { return exact("Wireshark", "devtools"); }
+    if lower.contains("fiddler") { return exact("Fiddler", "devtools"); }
+    if lower.contains("charles") && lower.contains("proxy") { return exact("Charles Proxy", "devtools"); }
+    if lower.contains("burp suite") { return exact("Burp Suite", "devtools"); }
+    if lower.contains("mitmproxy") { return exact("mitmproxy", "devtools"); }
+    if lower == "npcap" || lower.starts_with("npcap ") || lower.contains("winpcap") { return exact("Npcap / WinPcap", "sdk"); }
+    if lower.contains("apple mobile device support") || lower.contains("apple mobile device") { return exact("Apple Mobile Device", "sdk"); }
+    if lower == "bonjour" || lower.starts_with("bonjour ") { return exact("Bonjour", "sdk"); }
+    if lower.contains("google usb driver") || lower.contains("android usb driver") || lower.contains("adb driver") { return exact("Android USB Driver", "sdk"); }
 
     if lower.starts_with("python ") && !lower.contains("launcher") { return exact("Python", "runtime"); }
     if lower == "node.js" || lower.starts_with("node.js ") { return exact("Node.js", "runtime"); }
@@ -444,7 +529,7 @@ fn classify_installed_app(display_name: &str) -> Option<(String, String)> {
 
     if lower.contains("mysql") { return exact("MySQL", "sdk"); }
     if lower.contains("postgresql") { return exact("PostgreSQL", "sdk"); }
-    if lower.contains("redis") { return exact("Redis", "sdk"); }
+    if lower == "redis" || lower.starts_with("redis ") || lower.contains("redis for windows") || lower.starts_with("memurai") { return exact("Redis", "sdk"); }
     if lower.contains("cuda") { return exact("CUDA", "sdk"); }
     if lower.contains("android sdk") { return exact("Android SDK", "sdk"); }
 
@@ -496,7 +581,7 @@ fn classify_appx(name: &str) -> Option<(String, String)> {
     if lower.contains("chatgpt") || lower.contains("openai") { return Some(("ChatGPT".to_string(), "ai".to_string())); }
     if lower.contains("claude") || lower.contains("anthropic") { return Some(("Claude".to_string(), "ai".to_string())); }
     if lower.contains("workbuddy") { return Some(("WorkBuddy".to_string(), "ai".to_string())); }
-    if lower.contains("codex") { return Some(("Codex".to_string(), "ai".to_string())); }
+    if lower.contains("codex") { return Some(("ChatGPT".to_string(), "ai".to_string())); }
     None
 }
 
@@ -526,6 +611,60 @@ ConvertTo-Json -InputObject @($items) -Compress
             source: "Microsoft Store / AppX".to_string(),
             active: false,
             note: Some(package),
+        });
+    }
+    result
+}
+
+fn classify_dev_driver_service(name: &str) -> Option<(String, String, String)> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("npcap") || lower == "npf" || lower.contains("winpcap") {
+        return Some(("Npcap / WinPcap".to_string(), "sdk".to_string(), "driver".to_string()));
+    }
+    if lower.contains("vmware") || lower.starts_with("vmnet") || lower.starts_with("vmusb") {
+        return Some(("VMware".to_string(), "devtools".to_string(), "driver".to_string()));
+    }
+    if lower.contains("apple mobile device") || lower.contains("usbaapl") {
+        return Some(("Apple Mobile Device".to_string(), "sdk".to_string(), "driver".to_string()));
+    }
+    if lower.contains("android") || lower.contains("adb") || lower.contains("google usb") {
+        return Some(("Android USB Driver".to_string(), "sdk".to_string(), "driver".to_string()));
+    }
+    if lower.contains("libusb") {
+        return Some(("libusb".to_string(), "sdk".to_string(), "driver".to_string()));
+    }
+    None
+}
+
+fn scan_dev_driver_services() -> Vec<ToolInstallation> {
+    // Lightweight targeted service/driver inventory. This deliberately avoids a
+    // full PnP/WMI driver walk during the normal scan.
+    let script = r#"
+$ErrorActionPreference='SilentlyContinue'
+$items=Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Services\*' | Where-Object {
+ $_.PSChildName -match 'Npcap|NPF|WinPcap|VMware|VMnet|VMUSB|Apple|usbaapl|Android|ADB|libusb' -or
+ $_.DisplayName -match 'Npcap|WinPcap|VMware|Apple Mobile Device|Android|ADB|libusb'
+} | Select-Object @{n='Name';e={$_.PSChildName}},DisplayName,ImagePath,Start,Type
+ConvertTo-Json -InputObject @($items) -Compress
+"#;
+
+    let Some(value) = powershell_json(script) else { return Vec::new(); };
+    let mut result = Vec::new();
+    for item in json_array(value) {
+        let service_name = string_field(&item, "Name");
+        let display_name = string_field(&item, "DisplayName");
+        let identity = format!("{service_name} {display_name}");
+        let Some((family, category, entry_type)) = classify_dev_driver_service(&identity) else { continue; };
+        result.push(ToolInstallation {
+            tool: if display_name.is_empty() { service_name.clone() } else { display_name },
+            family,
+            category,
+            entry_type,
+            executable: string_field(&item, "ImagePath"),
+            version: "Windows 驱动 / 服务".to_string(),
+            source: "Windows Services Registry".to_string(),
+            active: false,
+            note: if service_name.is_empty() { None } else { Some(format!("服务/驱动名：{service_name}")) },
         });
     }
     result
@@ -738,7 +877,7 @@ fn category_rank(category: &str) -> u8 {
 
 fn entry_rank(entry_type: &str) -> u8 {
     match entry_type {
-        "runtime" | "toolchain" | "application" | "cli" | "service" => 0,
+        "runtime" | "toolchain" | "application" | "cli" | "service" | "driver" => 0,
         "installation" | "suite" | "sdk" => 1,
         "runtime-component" => 2,
         "companion" => 3,
@@ -752,6 +891,7 @@ fn scan_tools() -> Vec<ToolInstallation> {
     let mut items = scan_command_tools();
     items.extend(scan_registry_apps());
     items.extend(scan_appx_apps());
+    items.extend(scan_dev_driver_services());
     items.extend(scan_visual_studio());
     items.extend(scan_windows_sdk());
     items.extend(scan_dotnet_details());
@@ -818,29 +958,28 @@ fn analyze(installations: &[ToolInstallation], paths: &[String], variables: &[En
             .collect::<Vec<_>>();
         if real_runtime.len() > 1 {
             let active = real_runtime.iter().find(|item| item.active).map(|item| item.version.as_str()).unwrap_or("未知");
-            let locations = real_runtime
-                .iter()
-                .map(|item| item.executable.as_str())
-                .take(3)
-                .collect::<Vec<_>>()
-                .join("；");
             issues.push(EnvironmentIssue {
-                level: "warning".to_string(),
-                title: format!("{family} 存在多个 PATH 运行时"),
-                description: format!("当前生效：{active}。检测到 {} 个真实运行入口：{}{}", real_runtime.len(), locations, if real_runtime.len() > 3 { "……" } else { "" }),
+                level: "info".to_string(),
+                title: format!("{family} 检测到多个版本"),
+                description: format!("检测到 {} 个真实运行入口，当前生效：{active}。多版本本身是正常开发需求，不计入健康度扣分。", real_runtime.len()),
                 family: Some(family.to_string()),
-                penalty: 8,
+                penalty: 0,
             });
         }
 
         let aliases = items.iter().filter(|item| item.entry_type == "alias").count();
         if aliases > 0 {
+            let alias_is_problem = real_runtime.is_empty();
             issues.push(EnvironmentIssue {
-                level: "warning".to_string(),
-                title: format!("{family} 存在系统别名"),
-                description: format!("检测到 {aliases} 个 Windows App Alias / 非真实运行入口。别名不会被计为独立安装版本。"),
+                level: if alias_is_problem { "warning".to_string() } else { "info".to_string() },
+                title: if alias_is_problem { format!("{family} 只有系统别名") } else { format!("{family} 存在系统别名") },
+                description: if alias_is_problem {
+                    format!("检测到 {aliases} 个 Windows App Alias，但没有发现真实运行时。此时命令可能只会跳转 Microsoft Store。")
+                } else {
+                    format!("检测到 {aliases} 个 Windows App Alias，同时存在真实运行时；别名不计为独立版本，也不扣健康分。")
+                },
                 family: Some(family.to_string()),
-                penalty: if family == "Python" { 3 } else { 1 },
+                penalty: if alias_is_problem { 5 } else { 0 },
             });
         }
     }
@@ -1163,7 +1302,7 @@ fn management_plan_for(request: &ManagementRequest) -> ManagementPlan {
             steps.push(step("保存状态", "记录版本、路径、PATH 与关联信息。".to_string(), "safe"));
             steps.push(step("重新获取同版本", "从对应官方 Provider 获取并校验同版本安装包。".to_string(), "warning"));
             steps.push(step("恢复关联", "安装完成后恢复 PATH、shim 和项目关联。".to_string(), "warning"));
-            warnings.push("v0.2.0 只为 DevEnv 托管环境预留重装事务接口；外部环境需要对应官方 Provider 后才会开放。".to_string());
+            warnings.push("v0.2.1 只为 DevEnv 托管环境预留重装事务接口；外部环境需要对应官方 Provider 后才会开放。".to_string());
             (caps.can_reinstall, false, "重新安装", "保持版本和主要配置不变，重新部署环境本体。")
         }
         "uninstall" => {
@@ -1699,8 +1838,8 @@ fn purge_quarantine() -> Result<OperationResult, String> {
     })
 }
 
-#[tauri::command]
-fn scan_environment() -> ScanReport {
+fn build_scan_report() -> ScanReport {
+    let started = Instant::now();
     let installations = scan_tools();
     let path_entries = path_entries();
     let environment_variables = environment_variables();
@@ -1708,6 +1847,7 @@ fn scan_environment() -> ScanReport {
 
     ScanReport {
         generated_at: Utc::now().to_rfc3339(),
+        scan_duration_ms: started.elapsed().as_millis(),
         hostname: hostname::get()
             .map(|value| value.to_string_lossy().to_string())
             .unwrap_or_else(|_| "Unknown".to_string()),
@@ -1720,6 +1860,13 @@ fn scan_environment() -> ScanReport {
         path_entries,
         storage_paths: storage_paths(),
     }
+}
+
+#[tauri::command]
+async fn scan_environment() -> Result<ScanReport, String> {
+    tauri::async_runtime::spawn_blocking(build_scan_report)
+        .await
+        .map_err(|error| format!("扫描任务异常：{error}"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

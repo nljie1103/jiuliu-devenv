@@ -58,6 +58,7 @@ export interface StoragePathInfo {
 
 export interface ScanReport {
   generatedAt: string
+  scanDurationMs: number
   hostname: string
   username: string
   os: string
