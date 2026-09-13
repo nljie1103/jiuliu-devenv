@@ -1,6 +1,6 @@
 # 九流 · 构建环境安装与整理
 
-Windows 开发环境统一管理器。当前版本 **v0.1.5** 仍为安全的只读扫描版。
+Windows 开发环境统一管理器。当前版本 **v0.1.6** 仍为安全的只读扫描版。
 
 ## 技术栈
 
@@ -12,7 +12,7 @@ Windows 开发环境统一管理器。当前版本 **v0.1.5** 仍为安全的只
 - shadcn 风格组件结构
 - Lucide Icons (`@lucide/vue`)
 
-## v0.1.5
+## v0.1.6
 
 - 保持四个主页面：首页 / 已安装环境 / 安装新环境 / 设置
 - Rust 原生扫描 Python、Node.js、Java、PHP、Git、C/C++、CMake、Go、Rust、.NET
@@ -21,12 +21,12 @@ Windows 开发环境统一管理器。当前版本 **v0.1.5** 仍为安全的只
 - Microsoft Store Python Alias 提示
 - 环境健康度与浅色/深色模式
 - 修复 Tauri Windows 图标资源
-- 项目版本号统一为 0.1.5
+- 项目版本号统一为 0.1.6
 - pnpm 统一为 12.4.1
 - Lucide Vue 迁移到 `@lucide/vue`
 - **源码根目录只保留一个 `jiuliu-build.bat`**
 
-> v0.1.5 不修改 PATH，不删除文件，不安装或卸载任何开发环境。
+> v0.1.6 不修改 PATH，不删除文件，不安装或卸载任何开发环境。
 
 ## Windows 构建依赖
 
@@ -68,6 +68,9 @@ src-tauri\target\release\bundle\nsis\
 
 v0.2 将开始加入 Provider 体系、官方版本列表、官方源下载、SHA256/签名校验、统一 Runtime 目录、Shim/版本切换，以及 Transaction/Undo 回滚。
 
-### v0.1.5 build fix
+### v0.1.6 build fix
 
 pnpm 12 no longer reads `pnpm.onlyBuiltDependencies` from `package.json`. The project now stores this setting in `pnpm-workspace.yaml`, allowing the required `esbuild` postinstall script during a clean one-click build.
+
+### v0.1.6 build fix
+pnpm 12 no longer uses the old `onlyBuiltDependencies` configuration. The project now uses `allowBuilds: { esbuild: true }` in `pnpm-workspace.yaml` so a clean one-click build can install Vite/esbuild dependencies without interactive approval.

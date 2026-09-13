@@ -2,10 +2,10 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 color 07
-title Jiuliu Build - v0.1.5
+title Jiuliu Build - v0.1.6
 
 echo ============================================================
-echo   Jiuliu DevEnv v0.1.5 - Release Builder
+echo   Jiuliu DevEnv v0.1.6 - Release Builder
 echo ============================================================
 echo.
 
